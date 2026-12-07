@@ -42,8 +42,11 @@ const QUERY_TIMEOUT: Duration = Duration::from_millis(50);
 /// outcome — daemon down, timeout, non-`Suggestions` response — so the
 /// render layer has a single uniform "draw nothing" path.
 ///
-/// Rows come back exactly as the daemon sent them, including a
-/// command-word correction carrying a [`nerv_engine::ReplaceSpan`]. The
+/// Rows come back as the daemon sent them, including a command-word
+/// correction carrying a [`nerv_engine::ReplaceSpan`] — passed once more
+/// through [`nerv_engine::wire::sanitize_suggestions`], so a daemon from
+/// before the reply boundary sanitised them still cannot put a terminal
+/// control on the screen or the shell's stdin. The
 /// two kinds are told apart by [`crate::correction`], because the answer
 /// differs per row kind and the split needs the buffer, which this
 /// function has already handed off.
@@ -56,7 +59,9 @@ pub async fn complete(line: &str, cursor: usize, cwd: Option<String>) -> Vec<Sug
         typed: None,
     };
     match tokio::time::timeout(QUERY_TIMEOUT, ipc_client::query(&req)).await {
-        Ok(Ok(Response::Suggestions { items, .. })) => items,
+        Ok(Ok(Response::Suggestions { items, .. })) => {
+            nerv_engine::wire::sanitize_suggestions(items)
+        }
         _ => Vec::new(),
     }
 }

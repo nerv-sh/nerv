@@ -36,7 +36,9 @@ pub fn compute_ghost(buffer: &str, insertion: &str) -> Option<String> {
         return None;
     }
     let remainder = insertion.strip_prefix(token)?;
-    if remainder.is_empty() {
+    // Right-arrow writes the remainder to the shell's stdin: a newline
+    // would run what follows it, an escape would drive the terminal.
+    if remainder.is_empty() || !nerv_engine::wire::is_safe_insertion(remainder) {
         return None;
     }
     Some(remainder.to_string())
@@ -69,6 +71,16 @@ pub fn clear_seq() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Slice 02 (security A, item 1): Right-arrow writes the ghost to the
+    /// shell's stdin, so a remainder holding a newline (it would run the
+    /// rest) or an escape (it would drive the terminal) is never offered.
+    #[test]
+    fn unsafe_insert_ghost_is_refused() {
+        assert_eq!(compute_ghost("cat fo", "foo\nid"), None);
+        assert_eq!(compute_ghost("cat x", "x\x1b]0;pwn\x07"), None);
+        assert_eq!(compute_ghost("cat z", "z\u{202e}txt.exe"), None);
+    }
 
     #[test]
     fn ghost_extends_current_token() {
