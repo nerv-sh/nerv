@@ -60,9 +60,9 @@ pub fn is_unsafe_char(c: char) -> bool {
 }
 
 /// Whether `c` is invisible and only makes two names look alike (`main`
-/// and `main\u{200b}`): the zero-width space and joiners of other
-/// scripts' format chars, fillers, tags and the variation selectors that
-/// shape nothing a terminal draws. Shown as `?` ([`display_text`]) but
+/// and `main\u{200b}`): the zero-width space, other scripts' format
+/// chars, fillers, tags and the variation selectors that shape nothing a
+/// terminal draws. Shown as `?` ([`display_text`]) but
 /// still inserted — the name with it is the real name. ZWNJ, ZWJ and
 /// VS15/VS16 are not here: emoji and Persian or Indic names need them.
 pub fn is_disguising_char(c: char) -> bool {
@@ -99,6 +99,21 @@ pub fn display_text(s: &str) -> String {
         .map(|c| match c {
             '\t' | '\n' | '\r' => ' ',
             c if is_unsafe_char(c) || is_disguising_char(c) => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// A field the widget inserts as-is — a row's insertion, the ghost line:
+/// only the row-format chars become a space and an [`is_unsafe_char`]
+/// becomes `?` (a reply that went through [`sanitize_suggestions`] has
+/// none). An [`is_disguising_char`] stays: it is part of the real name,
+/// and `?` in its place would insert another one.
+pub fn insertion_field(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\t' | '\n' | '\r' => ' ',
+            c if is_unsafe_char(c) => '?',
             c => c,
         })
         .collect()
@@ -155,7 +170,7 @@ pub fn wire_desc(desc: &str) -> String {
 /// row rewrites (a corrected command word) — and empty for the usual
 /// "replace the token under the cursor".
 pub fn wire_line(s: &Suggestion) -> String {
-    let insertion = wire_field(&s.insertion);
+    let insertion = insertion_field(&s.insertion);
     let display = wire_field(&s.display);
     let desc = wire_desc(s.description.as_deref().unwrap_or(""));
     let icon = wire_field(s.icon.as_deref().unwrap_or(""));
@@ -171,7 +186,7 @@ pub fn wire_line(s: &Suggestion) -> String {
 /// `NERV_TYPED`, or talks over the socket). The unit separator never
 /// starts a real row. An empty command means "the history has no match".
 pub fn ghost_line(ghost: &str) -> String {
-    format!("\x1fghost\t{}", wire_field(ghost))
+    format!("\x1fghost\t{}", insertion_field(ghost))
 }
 
 /// The `_complete` exit code for a reply that printed its rows.
@@ -744,6 +759,9 @@ mod tests {
         }]);
         assert_eq!(kept.len(), 1, "the real name is still offered");
         assert_eq!(kept[0].display, "main?");
+        // The widget inserts the real name; only the shown label is `?`.
+        assert_eq!(wire_line(&kept[0]), "main\u{200b}\tmain?\t\t\t");
+        assert_eq!(ghost_line("echo a\u{200b}"), "\x1fghost\techo a\u{200b}");
     }
 
     /// Ordinary text passes untouched: Hangul, emoji icons, punctuation.

@@ -310,8 +310,8 @@ impl Aggregates {
         }
         stat.last = stat.last.max(e.ts);
         stat.key = stat.frecency_key();
-        // A ghost is inserted whole: never one with a newline, a tab or
-        // any other char the widget would show as `?`.
+        // A ghost is inserted whole: never one with a newline, a tab, a
+        // terminal control or a bidi control (`wire::is_unsafe_char`).
         stat.no_ghost = !crate::wire::is_safe_insertion(&e.command);
         if !e.cwd.is_empty() {
             stat.in_dirs = stat.in_dirs.saturating_add(1);
