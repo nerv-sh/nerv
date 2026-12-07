@@ -1671,6 +1671,10 @@ fn cmd_uninstall(keep_config: bool, quiet: bool) -> anyhow::Result<()> {
 
     let mut log = UninstallLog::new(quiet);
 
+    // Step 0: a `brew services` LaunchAgent keeps nervd alive (KeepAlive),
+    // so it goes before the daemon is stopped or launchd restarts it.
+    stop_brew_service(&mut log);
+
     // Step 1-2: stop daemon (best-effort, idempotent)
     let stopped = stop_daemon_for_uninstall(&mut log);
     let _ = stopped;
@@ -1697,6 +1701,44 @@ fn cmd_uninstall(keep_config: bool, quiet: bool) -> anyhow::Result<()> {
     }
     let _ = home; // hush unused on no-HOME branch
     Ok::<(), anyhow::Error>(()).context("uninstall")
+}
+
+/// Unload the `brew services` LaunchAgent and delete its plist. Absent
+/// plist means the service was never enabled: launchctl is not called.
+/// `launchctl` comes from PATH, not `/bin`, so tests can stub it.
+fn stop_brew_service(log: &mut UninstallLog) {
+    let Some(plist) = paths::brew_service_plist() else {
+        return;
+    };
+    if std::fs::symlink_metadata(&plist).is_err() {
+        return;
+    }
+    let label = "brew service";
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    match std::process::Command::new("launchctl")
+        .arg("bootout")
+        .arg(&domain)
+        .arg(&plist)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(s) if s.success() => log.ok(label, format!("{} unloaded", paths::BREW_SERVICE_LABEL)),
+        Ok(s) => log.warn(
+            label,
+            &format!("launchctl bootout {domain} exited {s}; run: brew services stop nerv"),
+        ),
+        Err(e) => log.warn(
+            label,
+            &format!("launchctl: {e}; run: brew services stop nerv"),
+        ),
+    }
+    match std::fs::remove_file(&plist) {
+        Ok(()) => log.ok(label, format!("removed {}", plist.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log.warn(label, &format!("{}: {e}", plist.display())),
+    }
 }
 
 /// Remove one [`paths::UninstallTarget`], keeping what `--keep-config`

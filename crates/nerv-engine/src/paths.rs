@@ -257,6 +257,45 @@ pub fn runtime_logs_dir() -> Option<PathBuf> {
     runtime_dir().map(|d| d.join(RUNTIME_LOGS_NAME))
 }
 
+/// Launchd label `brew services` gives the formula's service; its plist
+/// sits in `~/Library/LaunchAgents` while the service is enabled.
+pub const BREW_SERVICE_LABEL: &str = "homebrew.mxcl.nerv";
+
+/// The Homebrew prefix nerv was installed under: `HOMEBREW_PREFIX` when it
+/// is absolute, else the directory above `Cellar` in the resolved binary
+/// path. `None` when nerv is not a brew install.
+pub fn brew_prefix() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("HOMEBREW_PREFIX").map(PathBuf::from) {
+        if p.is_absolute() {
+            return Some(p);
+        }
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    brew_prefix_of(&exe)
+}
+
+/// The directory above the nearest `Cellar` ancestor of `exe`.
+pub fn brew_prefix_of(exe: &std::path::Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .find(|dir| dir.file_name() == Some(std::ffi::OsStr::new("Cellar")))
+        .and_then(|cellar| cellar.parent())
+        .map(std::path::Path::to_path_buf)
+}
+
+/// `var/log/nerv` under the brew prefix — the formula's `service` block
+/// sends nervd's output there.
+pub fn brew_log_dir() -> Option<PathBuf> {
+    brew_prefix().map(|p| p.join("var/log/nerv"))
+}
+
+/// The LaunchAgent plist `brew services start nerv` writes.
+pub fn brew_service_plist() -> Option<PathBuf> {
+    home().map(|h| {
+        h.join("Library/LaunchAgents")
+            .join(format!("{BREW_SERVICE_LABEL}.plist"))
+    })
+}
+
 /// What `--keep-config` keeps of an [`UninstallTarget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepConfig {
@@ -282,13 +321,14 @@ pub struct UninstallTarget {
 /// a new writer outside these directories adds its row here, and the
 /// uninstall test creates it.
 pub fn uninstall_targets() -> Vec<UninstallTarget> {
-    let rows: [(&'static str, Option<PathBuf>, KeepConfig); 6] = [
+    let rows: [(&'static str, Option<PathBuf>, KeepConfig); 7] = [
         ("cache", cache_dir(), KeepConfig::Nothing),
         ("logs", log_dir(), KeepConfig::Nothing),
         ("config", config_dir(), KeepConfig::Whole),
         ("data", data_dir(), KeepConfig::Files(&[SETTINGS_NAME])),
         ("pty sockets", runtime_sockets_dir(), KeepConfig::Nothing),
         ("pty logs", runtime_logs_dir(), KeepConfig::Nothing),
+        ("brew logs", brew_log_dir(), KeepConfig::Nothing),
     ];
     rows.into_iter()
         .filter_map(|(label, path, keep)| path.map(|path| UninstallTarget { label, path, keep }))
@@ -1009,5 +1049,19 @@ mod tests {
         // `mytool`; only the exact spelling counts.
         assert!(!on_path_in(&dirs, "MyTool"), "case must match exactly");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brew_prefix_is_the_dir_above_cellar() {
+        use std::path::Path;
+        assert_eq!(
+            brew_prefix_of(Path::new("/opt/homebrew/Cellar/nerv/0.1.0/bin/nerv")),
+            Some(PathBuf::from("/opt/homebrew"))
+        );
+        assert_eq!(
+            brew_prefix_of(Path::new("/Users/me/.cargo/bin/nerv")),
+            None,
+            "a non-brew install has no prefix"
+        );
     }
 }
