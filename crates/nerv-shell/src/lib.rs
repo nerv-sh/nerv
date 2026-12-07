@@ -187,6 +187,24 @@ pub fn upsert_block(existing: &str, block: &str) -> BlockUpsert {
     BlockUpsert { content, action }
 }
 
+/// True when a `MARKER_START` line has no `MARKER_END` after it — a
+/// hand-damaged rc. [`strip_blocks`] drops everything from such a start
+/// to EOF (the uninstall "trace zero" choice), so `nerv init` must not
+/// rewrite a file in this state: the user's lines after the marker
+/// would go with it.
+pub fn has_unterminated_block(content: &str) -> bool {
+    let mut inside = false;
+    for line in content.lines() {
+        let t = line.trim_end_matches(['\r', '\n']);
+        if !inside && t == MARKER_START {
+            inside = true;
+        } else if inside && t == MARKER_END {
+            inside = false;
+        }
+    }
+    inside
+}
+
 /// Count how many marker blocks appear in `content`. Used by tests
 /// and `nerv doctor` to verify idempotency invariants.
 pub fn count_blocks(content: &str) -> usize {
@@ -314,6 +332,18 @@ mod tests {
     fn strip_handles_only_block_no_user_code() {
         let zshrc = init_block("/opt/homebrew/bin/nerv", "1.0.0", "ts", "zsh");
         assert_eq!(strip_blocks(&zshrc), "");
+    }
+
+    #[test]
+    fn unterminated_block_is_detected() {
+        let block = init_block("/b/nerv", "0.1.0", "ts", "zsh");
+        assert!(!has_unterminated_block("alias x=y\n"));
+        assert!(!has_unterminated_block(&format!("a\n{block}b\n")));
+        assert!(!has_unterminated_block(&format!("{block}{block}")));
+        assert!(has_unterminated_block(&format!(
+            "a\n{MARKER_START}\neval x\nb\n"
+        )));
+        assert!(has_unterminated_block(&format!("{block}{MARKER_START}\n")));
     }
 
     #[test]

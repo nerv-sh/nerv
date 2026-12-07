@@ -285,7 +285,26 @@ fn apply_init_block(home: &std::path::Path, shell_name: &str, block: &str) {
         return;
     };
     let rc = home.join(rel);
-    let existing = std::fs::read_to_string(&rc).unwrap_or_default();
+    // Only a missing rc counts as empty. Any other read failure (a
+    // Latin-1 byte, a permission) would otherwise rewrite the user's
+    // whole file as just the block.
+    let existing = match paths::read_for_rewrite(&rc) {
+        Ok(content) => content.unwrap_or_default(),
+        Err(e) => {
+            eprintln!(
+                "[nerv] cannot read ~/{rel} ({e}) — left it unchanged; append the printed block manually"
+            );
+            return;
+        }
+    };
+    if nerv_shell::has_unterminated_block(&existing) {
+        eprintln!(
+            "[nerv] ~/{rel} has `{}` with no `{}` — left it unchanged; fix the markers, then rerun `nerv init {shell_name}`",
+            nerv_shell::MARKER_START,
+            nerv_shell::MARKER_END
+        );
+        return;
+    }
     let up = nerv_shell::upsert_block(&existing, block);
     if up.action == UpsertAction::Current {
         return;
@@ -1797,6 +1816,9 @@ fn strip_shell_hooks(
 
     let mut first_backup: Option<std::path::PathBuf> = None;
     let mut total_blocks_removed = 0usize;
+    // Files that hold (or may hold) a block we could not remove. "No
+    // marker blocks found" is only true when this stays 0.
+    let mut failed_files = 0usize;
 
     // Scan every shell's init file — see [`SHELL_INIT_FILES`]. `nerv init
     // {zsh,bash,fish}` all emit the same marker block, so a leftover bash/fish
@@ -1807,10 +1829,12 @@ fn strip_shell_hooks(
         if !path.exists() {
             continue;
         }
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
+        let content = match paths::read_for_rewrite(&path) {
+            Ok(Some(c)) => c,
+            Ok(None) => continue,
             Err(e) => {
                 log.warn("shell hook", &format!("read {}: {e}", path.display()));
+                failed_files += 1;
                 continue;
             }
         };
@@ -1822,6 +1846,7 @@ fn strip_shell_hooks(
         let backup = path.with_extension(format!("nerv-backup-{}", chrono_like_timestamp()));
         if let Err(e) = fs::copy(&path, &backup) {
             log.warn("shell hook", &format!("backup {}: {e}", backup.display()));
+            failed_files += 1;
             continue;
         }
         // temp+rename through the shared writer, same as `nerv init`
@@ -1829,6 +1854,7 @@ fn strip_shell_hooks(
         // a torn read must not be possible for a shell sourcing it.
         if let Err(e) = paths::write_atomic(&path, &stripped) {
             log.warn("shell hook", &format!("write {}: {e}", path.display()));
+            failed_files += 1;
             continue;
         }
         total_blocks_removed += count;
@@ -1842,7 +1868,7 @@ fn strip_shell_hooks(
             "shell hook",
             format!("removed {total_blocks_removed} block(s)"),
         );
-    } else {
+    } else if failed_files == 0 {
         log.ok("shell hook", "no marker blocks found".into());
     }
     Ok(first_backup)
