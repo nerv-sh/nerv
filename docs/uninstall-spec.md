@@ -28,16 +28,21 @@ uninstall 이 식별·제거해야 할 모든 경로/리소스의 권위 있는 
 | 1 | shell hook | `~/.zshrc` 의 `# >>> nerv >>>` ~ `# <<< nerv <<<` 블록 | `eval "$(nerv init zsh)"` (rc 에 마커 블록 자동 기록·멱등 갱신; `>> ~/.zshrc` 리다이렉트도 동일 블록) | **삭제** |
 | 2 | 데몬 프로세스 | `nervd` (PID 추적: `~/Library/Caches/nerv/nervd.pid`) | `nerv start` 또는 자동 기동 | **종료** |
 | 3 | 데몬 소켓 | `~/Library/Caches/nerv/nervd.sock` | nervd | 삭제 |
-| 4 | 데몬 로그 | `~/Library/Logs/nerv/nervd.log` (+ 회전 파일) | nervd | 삭제 |
+| 4 | 로그 디렉터리 | `~/Library/Logs/nerv/` — `nervd.log` (+ 회전 파일), `pty/<tty>.log` (nerv-pty 세션 로그) | nervd, nerv-pty | 삭제 |
 | 5 | 캐시 디렉터리 | `~/Library/Caches/nerv/` 전체 — `specs/`, `frecency.tsv`, **`misses.tsv`** (spec 없는 명령 로컬 집계, `nerv doctor` 의 `spec misses` 행 출처), **`derived/`** (명령의 `--help` 에서 자동 추출한 spec — spec-conversion-policy §6.2), **`history.tsv`**·`history.tsv.lock` (실행한 명령 기록, 0600 — history-suggestions.md §2), **`init.zsh`** (`nerv init zsh --shell-script` 가 쓰는 위젯 스크립트 캐시 — rc 블록이 source), **`autosuggest-seen`** (위젯이 zsh-autosuggestions 를 찾았을 때의 모드 — 안내 1회·`nerv doctor` 행, history-suggestions.md §7), **`terminal-seen`** (매트릭스 밖 터미널 고지를 이미 낸 터미널 이름 — terminal-compat.md §1) 포함 | 다양 | 삭제 |
 | 6 | 설정 디렉터리 | `~/.config/nerv/` (XDG_CONFIG_HOME 존중) — `nerv.toml` + **`specs/` 사용자 overlay spec** (spec-conversion-policy §6.1) 포함 | 사용자 또는 `nerv init` | **삭제** (옵션 시 보존 — overlay spec 도 `--keep-config` 로만 살아남는다) |
 | 7 | Homebrew 흔적 | `/opt/homebrew/bin/nerv`, 동봉 spec (`…/share/nerv/specs/`), formula 메타 | `brew install` | brew 가 처리 |
+| 8 | data 디렉터리 | `~/Library/Application Support/nerv/` — `settings.json`, `data.sqlite3`, `history` | nerv-pty (`NERV_PTY=1`) | 삭제 (옵션 시 `settings.json` 만 보존) |
+| 9 | PTY 런타임 | `$TMPDIR/nervrun/` (세션 소켓 — 세션 종료 때 지운다), `$TMPDIR/nervlog/` (이전 버전의 PTY 로그) | nerv-pty | 삭제 |
+| 10 | brew 서비스 | `~/Library/LaunchAgents/homebrew.mxcl.nerv.plist`, `<brew prefix>/var/log/nerv/` | `brew services start nerv` | 삭제 (§6) |
 
-> **v1.0 비대상**: LaunchAgent (`~/Library/LaunchAgents/sh.nerv.nervd.plist`) — v1.0 은 `nerv start` / `stop` 수동 라이프사이클만. 자동 기동 도입 (v1.x) 시점에 본 인벤토리에 8번으로 추가하고 §4 step 6 도 함께 부활한다.
+> **정본**: 4·5·6·8·9·10 행의 디렉터리 목록은 `nerv_engine::paths::uninstall_targets` 가 소유한다. 새 쓰기 경로는 그 목록에 행을 더하고 `crates/nerv-cli/tests/uninstall_sweep.rs` 가 그 경로를 만든다.
+
+> **LaunchAgent**: nerv 자신은 LaunchAgent 를 쓰지 않는다 (`nerv start` / `stop` 수동 라이프사이클). 유일한 LaunchAgent 는 `brew services` 가 쓰는 10행이다.
 >
 > **v1.0 M0 비대상 (M1 도입 예정)**: `nerv-pty` (← upstream figterm) PTY shim 바이너리 — PRD v0.6 §5.8 의 opt-in path (`NERV_PTY=1`) 도입 시 sibling 바이너리 + `NERV_PTY_BIN` export 라인 + per-shell bootstrap이 §2 인벤토리에 추가됨. §11 참조.
 
-> **macOS 경로 일관성 원칙**: 캐시 = `~/Library/Caches/nerv/`, 로그 = `~/Library/Logs/nerv/`, 설정 = `~/.config/nerv/`.
+> **macOS 경로 일관성 원칙**: 캐시 = `~/Library/Caches/nerv/`, 로그 = `~/Library/Logs/nerv/`, 설정 = `~/.config/nerv/`, PTY 데이터 = `~/Library/Application Support/nerv/`.
 
 ---
 
@@ -69,6 +74,8 @@ if [[ -r "$HOME/Library/Caches/nerv/init.zsh" ]] && source "$HOME/Library/Caches
 
 ```
 1. lock 획득 (~/Library/Caches/nerv/uninstall.lock)
+1.5. brew 서비스 해제 (§6): LaunchAgent plist 가 있으면 launchctl bootout gui/<uid> 후 plist 삭제
+     — KeepAlive 가 2 에서 멈춘 데몬을 되살리지 않도록 데몬보다 먼저
 2. 데몬 graceful stop:
    a. nervd.pid 읽기
    b. SIGTERM 전송 → 5초 대기
@@ -81,8 +88,11 @@ if [[ -r "$HOME/Library/Caches/nerv/init.zsh" ]] && source "$HOME/Library/Caches
    d. 마커 블록만 제거된 결과를 atomic write (임시파일 → rename)
    e. 백업: 원본을 ~/.zshrc.nerv-backup-<timestamp> 로 1회 복사
 4. 캐시 삭제: rm -rf ~/Library/Caches/nerv/
-5. 로그 삭제: rm -rf ~/Library/Logs/nerv/ (단, 본 uninstall 의 로그 §10 은 보존)
+5. 로그 삭제: rm -rf ~/Library/Logs/nerv/ 와 <brew prefix>/var/log/nerv/
 6. 설정 삭제 (--keep-config 미지정 시): rm -rf ~/.config/nerv/
+6.5. PTY 흔적 삭제: ~/Library/Application Support/nerv/ (--keep-config 시 settings.json 만 남김),
+     $TMPDIR/nervrun/, $TMPDIR/nervlog/
+     (4–6.5 는 `paths::uninstall_targets` 를 순서대로 돈다)
 7. lock 해제
 8. 사용자 알림: stdout 1줄 — "nerv removed. backup: ~/.zshrc.nerv-backup-<ts>"
 ```
@@ -107,7 +117,7 @@ nerv uninstall --keep-config
 ```
 
 - §2 인벤토리 표의 *"--keep-config 시"* 컬럼 따름.
-- 보존: `~/.config/nerv/` 만.
+- 보존: `~/.config/nerv/` 와 `~/Library/Application Support/nerv/settings.json` (PTY 설정). 같은 디렉터리의 `data.sqlite3`·`history` 는 명령 기록이라 지운다.
 - 삭제: 그 외 모두 + zshrc 마커 블록 제거.
 - 재설치 시 기존 사용자 설정 복원.
 
@@ -118,6 +128,8 @@ nerv uninstall --keep-config
 ## 6. brew 통합
 
 `brew uninstall nerv` 도 본 문서의 *모든 인수 기준* 을 만족해야 한다.
+
+> **현재 상태 — 미충족**: `packaging/homebrew/nerv.rb` 에는 uninstall 훅이 없다. 아래 `post_uninstall` 은 목표 설계이고, 그 전까지 §7.8 은 통과하지 않는다 — 사용자가 `brew uninstall` 전에 `nerv uninstall` 을 돌려야 한다.
 
 Homebrew formula 의 `post_uninstall` 훅에서:
 
@@ -134,6 +146,8 @@ nerv has been removed.
 A backup of your .zshrc was saved to ~/.zshrc.nerv-backup-<timestamp>.
 Restart your shell to complete cleanup.
 ```
+
+**brew services**: formula 의 `service` 블록은 nervd 를 KeepAlive 로 띄우고 출력을 `<brew prefix>/var/log/nerv/nervd.log` 에 쓴다. `nerv uninstall` 은 `~/Library/LaunchAgents/homebrew.mxcl.nerv.plist` 가 있으면 `launchctl bootout gui/<uid> <plist>` 로 서비스를 내리고 plist 를 지운다 — `brew` 를 부르지 않는다. bootout 이 실패하면 경고 행에 `brew services stop nerv` 를 안내하고 exit 1. brew prefix 는 `HOMEBREW_PREFIX` (절대 경로일 때), 없으면 실행 파일 경로의 `Cellar` 위 디렉터리다. 둘 다 없으면 brew 설치가 아니라 건너뛴다.
 
 `brew uninstall` 후 `nerv` 바이너리는 brew 가 제거하므로, post_uninstall 은 brew 가 바이너리 삭제하기 *전에* 실행되어야 한다 (Homebrew 의 기본 순서).
 
@@ -267,9 +281,7 @@ THEN: 정상 동작 (zsh 가 현재 기본 셸인지와 무관하게 마커 제�
 
 ## 10. 로깅
 
-uninstall 의 모든 단계는 `~/Library/Logs/nerv/uninstall-<timestamp>.log` 에 기록. `--quiet` 옵션 시 stdout 만 억제, 로그는 유지.
-
-uninstall 자체의 로그는 §4 step 5 ("로그 삭제")에서 제거되지 않는다 — 디버깅을 위해 *남긴다*. 사용자가 직접 정리하거나, 다음 nerv 설치 시 자동 정리.
+uninstall 은 단계마다 한 줄을 stdout (성공) / stderr (경고) 에 쓴다. 로그 파일은 남기지 않는다 — 파일을 남기면 §1 "흔적 0" 과 모순이다. `--quiet` 는 두 출력을 모두 억제하고 exit code 만 남긴다.
 
 **v0.6 구현 매핑**: 로그 디렉터리 (`~/Library/Logs/nerv/`) 의 생성/회전은 `crates/nerv-log` (← upstream fig_log 흡수, 경로 재배선) 가 담당. PII 미기록 정책 (§3.5) 은 흡수 후에도 유지 (CLAUDE.md §4 invariant 의 "Q 경로 잔존 금지" 행 참조).
 
@@ -277,13 +289,13 @@ uninstall 자체의 로그는 §4 step 5 ("로그 삭제")에서 제거되지 �
 
 ## 11. M1 figterm (`nerv-pty`) opt-in 시 인벤토리 추가분
 
-PRD v0.6 §5.8 의 opt-in path 는 환경 변수 게이트 (`NERV_PTY=1`, `--pty` 플래그 없음) — 활성화되면 본 §2 표에 다음 항목이 추가된다:
+PRD v0.6 §5.8 의 opt-in path 는 환경 변수 게이트 (`NERV_PTY=1`, `--pty` 플래그 없음) — 활성화되면 본 §2 표에 다음 항목이 추가된다 (PTY 가 쓰는 디렉터리 — data·런타임·로그 — 는 §2 4·8·9 행):
 
 | # | 종류 | 경로 / 리소스 | 생성 주체 | `--keep-config` 시 |
 |---|------|---------------|----------|-------------------|
-| 8 | PTY shim 바이너리 | `nerv` 옆의 sibling (`NERV_PTY_BIN` export 로 고정) | brew/tarball 동봉 | 삭제 |
-| 9 | `export NERV_PTY_BIN=…` (zsh/bash) / `set -gx NERV_PTY_BIN …` (fish) 라인 | 셸 rc 마커 블록 내부 (`eval "$(nerv init <shell>)"` 가 영속화) | `nerv init <shell>` (NERV_PTY=1 시) | 삭제 |
-| 10 | PTY bootstrap 스크립트 (`_nerv-pty.zsh` / `_nerv-pty.bash` / `_nerv-pty.fish`) | ZLE 위젯 대신 emit (`shell-integrations/`) | `nerv init <shell>` (NERV_PTY=1 시, 위젯과 상호배타) | 삭제 |
+| 11 | PTY shim 바이너리 | `nerv` 옆의 sibling (`NERV_PTY_BIN` export 로 고정) | brew/tarball 동봉 | 삭제 |
+| 12 | `export NERV_PTY_BIN=…` (zsh/bash) / `set -gx NERV_PTY_BIN …` (fish) 라인 | 셸 rc 마커 블록 내부 (`eval "$(nerv init <shell>)"` 가 영속화) | `nerv init <shell>` (NERV_PTY=1 시) | 삭제 |
+| 13 | PTY bootstrap 스크립트 (`_nerv-pty.zsh` / `_nerv-pty.bash` / `_nerv-pty.fish`) | ZLE 위젯 대신 emit (`shell-integrations/`) | `nerv init <shell>` (NERV_PTY=1 시, 위젯과 상호배타) | 삭제 |
 
 **브랜드 정합 참고**: figterm path 가 활성화되면 다음 env var 와 설정
 키가 사용자 환경에 잔존할 수 있다 — uninstall 은 이들을 *직접*
@@ -316,3 +328,4 @@ opt-in 사용자만 §11 추가분도 검증 대상.
 
 *v1.6 — 명령 기록·init 캐시 (2026-09-27). §2 행 5 에 `history.tsv`·`history.tsv.lock`·`init.zsh` 명시, §3 zsh 블록이 캐시를 먼저 source 하고 없거나 낡으면(다른 nerv 바이너리 — 크기·mtime·inode 스탬프) eval. 캐시 디렉터리 아래라 §4 step 4 가 이미 덮는다 — 절차 무변경.*
 *v1.7 — 고아 크레이트 제거 정합. `nerv-integrations` (upstream fig_integrations 흡수분) 가 uninstall에 배선된 적이 없어 크레이트째 제거 + 머리말 v0.6 정합행·§5.1 매핑 정정 (마커는 nerv-shell 자족, 본문 eval 1줄; MARKER_BEGIN/END 오기명 → START/END). 인수 기준 / 절차 자체는 무변경.*
+*v1.8 — 경로 정본 정합 (2026-12-07). §2 에 data 디렉터리·PTY 런타임·brew 서비스 행 (8–10) 추가, §11 행 번호 11–13 으로 이동, 목록 정본을 `nerv_engine::paths::uninstall_targets` 로 지정. §4 에 1.5 (brew 서비스 bootout)·6.5 (PTY 흔적) 추가, §5 `--keep-config` 가 `settings.json` 도 보존, §6 에 `post_uninstall` 미구현 상태와 brew services 처리 명시, §10 을 코드대로 stdout/stderr 만으로 정정. 변경 트리거: 새 쓰기 경로 추가 시.*
