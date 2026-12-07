@@ -80,7 +80,8 @@ pub fn on_path(name: &str) -> bool {
 ///
 /// An existing target keeps its permissions — an rc file the user
 /// made `0600` must not come back `0644`. Cache files are created
-/// fresh and take the default.
+/// fresh and take the default. A symlinked target is written through:
+/// the link stays and the file it points at is replaced.
 /// Temp path for [`write_atomic`]: pid + a process-wide counter, so two
 /// concurrent writers never share one. `create_new` below turns a
 /// (near-impossible) collision into an error instead of interleaved
@@ -92,8 +93,48 @@ fn unique_tmp_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(path.with_file_name(format!("{file_name}.nerv-tmp.{}.{}", std::process::id(), n)))
 }
 
+/// Where a write to `path` must land: `path` itself, or — when it is a
+/// symlink (a dotfiles-managed rc) — the file the link chain ends at.
+/// Renaming over the link path would replace the link with a regular
+/// file and silently detach the user's repo copy. Followed by hand
+/// (not `canonicalize`) so a link to a not-yet-existing file resolves
+/// too; the hop limit turns a link loop into an error.
+fn resolve_write_target(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&cur)?;
+                cur = match cur.parent() {
+                    Some(parent) if target.is_relative() => parent.join(target),
+                    _ => target,
+                };
+            }
+            _ => return Ok(cur),
+        }
+    }
+    Err(std::io::Error::other("too many levels of symbolic links"))
+}
+
+/// A user-owned file about to be rewritten, read so that a failure can
+/// never pass for "empty": only a missing file is `Ok(None)`. Any other
+/// read error, and bytes that are not UTF-8, are `Err` — the caller must
+/// then leave the file alone instead of writing a version built from
+/// nothing over the user's content.
+pub fn read_for_rewrite(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
+    let resolved = resolve_write_target(path)?;
+    let path = resolved.as_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -512,6 +553,104 @@ mod tests {
             .filter(|n| n.contains("nerv-tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp left behind: {leftovers:?}");
+    }
+
+    /// A dotfiles-managed rc is a symlink into a repo. Writing through
+    /// it must update the file the link points at and leave the link a
+    /// link — rename over the link path would turn it into a detached
+    /// regular file and the repo copy would silently stop being used.
+    #[test]
+    fn write_atomic_follows_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("dotfiles");
+        std::fs::create_dir(&repo).unwrap();
+        let real = repo.join("zshrc");
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.path().join(".zshrc");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        write_atomic(&link, "new").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link was replaced by a regular file"
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the link target keeps its mode");
+        let leftovers: Vec<_> = std::fs::read_dir(&repo)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("nerv-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp left behind: {leftovers:?}");
+    }
+
+    /// A relative link whose target does not exist yet: the write
+    /// creates the target and the link stays.
+    #[test]
+    fn write_atomic_follows_symlink_to_missing_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let link = tmp.path().join(".zshrc");
+        std::os::unix::fs::symlink("dotfiles/zshrc", &link).unwrap();
+        std::fs::create_dir(tmp.path().join("dotfiles")).unwrap();
+
+        write_atomic(&link, "new").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("dotfiles/zshrc")).unwrap(),
+            "new"
+        );
+    }
+
+    /// Only a missing file reads as "nothing there"; bytes that are not
+    /// UTF-8 are an error, never an empty string a caller would rewrite.
+    #[test]
+    fn read_for_rewrite_separates_missing_from_unreadable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert_eq!(read_for_rewrite(&tmp.path().join("absent")).unwrap(), None);
+        let text = tmp.path().join("text");
+        std::fs::write(&text, "a\n").unwrap();
+        assert_eq!(read_for_rewrite(&text).unwrap().as_deref(), Some("a\n"));
+        let latin1 = tmp.path().join("latin1");
+        std::fs::write(&latin1, b"# caf\xe9\n").unwrap();
+        let err = read_for_rewrite(&latin1).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(
+            read_for_rewrite(&dir).is_err(),
+            "a directory is not empty text"
+        );
+    }
+
+    /// A link loop is an error, not a hang or a write over the link.
+    #[test]
+    fn write_atomic_refuses_symlink_loop() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert!(write_atomic(&a, "x").is_err());
+        assert!(
+            std::fs::symlink_metadata(&a)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     /// The happy path replaces by rename and keeps the target's mode.
