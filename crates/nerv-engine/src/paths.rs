@@ -31,6 +31,19 @@ pub const INIT_CACHE_NAME: &str = "init.zsh";
 pub const AUTOSUGGEST_SEEN_NAME: &str = "autosuggest-seen";
 pub const DERIVED_SUBDIR: &str = "derived";
 
+/// `~/Library/Application Support/nerv/` — PTY mode's data dir
+/// (`nerv-util` `fig_data_dir`): `settings.json`, `data.sqlite3`, the
+/// legacy `history` file.
+pub const DATA_SUBDIR: &str = "Library/Application Support/nerv";
+/// The one file in [`DATA_SUBDIR`] that is configuration, kept by
+/// `nerv uninstall --keep-config`.
+pub const SETTINGS_NAME: &str = "settings.json";
+/// PTY session sockets under the runtime dir (`nerv-util` `sockets_dir`).
+pub const RUNTIME_SOCKETS_NAME: &str = "nervrun";
+/// PTY logs under the runtime dir (`nerv-util` `logs_dir`), written by
+/// releases before PTY logs moved to [`LOG_SUBDIR`].
+pub const RUNTIME_LOGS_NAME: &str = "nervlog";
+
 /// Whether `name` is an executable file in one of `dirs`.
 ///
 /// The spec-miss filter asks this of a name the daemon completed empty
@@ -176,6 +189,110 @@ pub fn log_dir() -> Option<PathBuf> {
 
 pub fn config_dir() -> Option<PathBuf> {
     home().map(|h| h.join(CONFIG_SUBDIR))
+}
+
+/// `~/Library/Application Support/nerv/` ([`DATA_SUBDIR`]).
+pub fn data_dir() -> Option<PathBuf> {
+    home().map(|h| h.join(DATA_SUBDIR))
+}
+
+/// The per-user runtime dir PTY mode keeps sockets and logs under, found
+/// the way `nerv-util` `runtime_dir` finds it (this crate does not
+/// depend on it; a nerv-pty test pins the two equal): `$XDG_RUNTIME_DIR`
+/// off macOS, then `$TMPDIR`, then the per-user temp dir (macOS
+/// `confstr`, elsewhere `std::env::temp_dir`).
+pub fn runtime_dir() -> Option<PathBuf> {
+    #[cfg(not(target_os = "macos"))]
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+    {
+        return Some(dir);
+    }
+    if let Some(dir) = std::env::var_os("TMPDIR") {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        darwin_user_temp_dir()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(std::env::temp_dir())
+    }
+}
+
+/// `confstr(_CS_DARWIN_USER_TEMP_DIR)` — the per-user temp dir launchd
+/// hands out as `$TMPDIR`.
+#[cfg(target_os = "macos")]
+fn darwin_user_temp_dir() -> Option<PathBuf> {
+    // SAFETY: the first call only asks for the length; the second writes
+    // at most `buf.len()` bytes into `buf`.
+    let len = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let written = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if written == 0 || written > buf.len() {
+        return None;
+    }
+    let text = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
+    Some(PathBuf::from(text.to_str().ok()?))
+}
+
+/// `<runtime dir>/nervrun` ([`RUNTIME_SOCKETS_NAME`]).
+pub fn runtime_sockets_dir() -> Option<PathBuf> {
+    runtime_dir().map(|d| d.join(RUNTIME_SOCKETS_NAME))
+}
+
+/// `<runtime dir>/nervlog` ([`RUNTIME_LOGS_NAME`]).
+pub fn runtime_logs_dir() -> Option<PathBuf> {
+    runtime_dir().map(|d| d.join(RUNTIME_LOGS_NAME))
+}
+
+/// What `--keep-config` keeps of an [`UninstallTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepConfig {
+    /// Nothing: removed either way.
+    Nothing,
+    /// The whole directory.
+    Whole,
+    /// These files at its top level; the rest goes.
+    Files(&'static [&'static str]),
+}
+
+/// One directory `nerv uninstall` removes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninstallTarget {
+    /// The step name `nerv uninstall` prints.
+    pub label: &'static str,
+    pub path: PathBuf,
+    pub keep: KeepConfig,
+}
+
+/// Every directory nerv writes, in the order `nerv uninstall` removes
+/// them (uninstall-spec §2, §11). The one list of where nerv's files go:
+/// a new writer outside these directories adds its row here, and the
+/// uninstall test creates it.
+pub fn uninstall_targets() -> Vec<UninstallTarget> {
+    let rows: [(&'static str, Option<PathBuf>, KeepConfig); 6] = [
+        ("cache", cache_dir(), KeepConfig::Nothing),
+        ("logs", log_dir(), KeepConfig::Nothing),
+        ("config", config_dir(), KeepConfig::Whole),
+        ("data", data_dir(), KeepConfig::Files(&[SETTINGS_NAME])),
+        ("pty sockets", runtime_sockets_dir(), KeepConfig::Nothing),
+        ("pty logs", runtime_logs_dir(), KeepConfig::Nothing),
+    ];
+    rows.into_iter()
+        .filter_map(|(label, path, keep)| path.map(|path| UninstallTarget { label, path, keep }))
+        .collect()
 }
 
 pub fn socket_path() -> Option<PathBuf> {

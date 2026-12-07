@@ -12,6 +12,7 @@ pub mod interceptor;
 pub mod ipc;
 pub mod logger;
 mod message;
+mod paths_parity;
 mod popup;
 pub mod pty;
 pub mod term;

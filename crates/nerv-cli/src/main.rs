@@ -1667,7 +1667,6 @@ fn upgrade_tier<'a>(current: char, gens: impl IntoIterator<Item = &'a Generator>
 
 fn cmd_uninstall(keep_config: bool, quiet: bool) -> anyhow::Result<()> {
     use anyhow::Context;
-    use std::fs;
     use std::path::PathBuf;
 
     let mut log = UninstallLog::new(quiet);
@@ -1686,39 +1685,9 @@ fn cmd_uninstall(keep_config: bool, quiet: bool) -> anyhow::Result<()> {
         }
     };
 
-    // Step 4: cache dir
-    if let Some(dir) = paths::cache_dir() {
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => log.ok("cache", format!("removed {}", dir.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                log.ok("cache", "already absent".into());
-            }
-            Err(e) => log.warn("cache", &format!("{e}")),
-        }
-    }
-
-    // Step 5: log dir
-    if let Some(dir) = paths::log_dir() {
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => log.ok("logs", format!("removed {}", dir.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                log.ok("logs", "already absent".into());
-            }
-            Err(e) => log.warn("logs", &format!("{e}")),
-        }
-    }
-
-    // Step 6: config dir
-    if keep_config {
-        log.ok("config", "preserved (--keep-config)".into());
-    } else if let Some(dir) = paths::config_dir() {
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => log.ok("config", format!("removed {}", dir.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                log.ok("config", "already absent".into());
-            }
-            Err(e) => log.warn("config", &format!("{e}")),
-        }
+    // Steps 4-7: every directory nerv writes (`paths::uninstall_targets`)
+    for target in paths::uninstall_targets() {
+        remove_uninstall_target(&target, keep_config, &mut log);
     }
 
     // Step 8: summary
@@ -1728,6 +1697,73 @@ fn cmd_uninstall(keep_config: bool, quiet: bool) -> anyhow::Result<()> {
     }
     let _ = home; // hush unused on no-HOME branch
     Ok::<(), anyhow::Error>(()).context("uninstall")
+}
+
+/// Remove one [`paths::UninstallTarget`], keeping what `--keep-config`
+/// asks for: the whole directory, or only the named files in it.
+fn remove_uninstall_target(
+    target: &paths::UninstallTarget,
+    keep_config: bool,
+    log: &mut UninstallLog,
+) {
+    use paths::KeepConfig;
+    use std::io::ErrorKind;
+    let (label, dir) = (target.label, &target.path);
+    let keep: &[&str] = match (keep_config, target.keep) {
+        (true, KeepConfig::Whole) => {
+            log.ok(label, "preserved (--keep-config)".into());
+            return;
+        }
+        (true, KeepConfig::Files(names)) => names,
+        _ => &[],
+    };
+    if keep.is_empty() {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => log.ok(label, format!("removed {}", dir.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => log.ok(label, "already absent".into()),
+            Err(e) => log.warn(label, &format!("{}: {e}", dir.display())),
+        }
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            log.ok(label, "already absent".into());
+            return;
+        }
+        Err(e) => {
+            log.warn(label, &format!("{}: {e}", dir.display()));
+            return;
+        }
+    };
+    let mut failed = false;
+    for entry in entries.flatten() {
+        if keep.iter().any(|k| entry.file_name() == *k) {
+            continue;
+        }
+        let path = entry.path();
+        // A symlinked directory is removed as the link, never followed.
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let removed = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(e) = removed {
+            failed = true;
+            log.warn(label, &format!("{}: {e}", path.display()));
+        }
+    }
+    if !failed {
+        log.ok(
+            label,
+            format!(
+                "removed {} except {} (--keep-config)",
+                dir.display(),
+                keep.join(", ")
+            ),
+        );
+    }
 }
 
 /// Stop the daemon as part of uninstall — SIGTERM with timeout, then
