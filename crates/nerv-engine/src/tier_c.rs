@@ -219,21 +219,12 @@ fn run_shell(cmd: &str, cwd: Option<&Path>) -> String {
 }
 
 fn spawn_shell(cmd: &str, cwd: Option<&Path>) -> String {
-    use std::process::{Command, Stdio};
-    let mut command = Command::new("sh");
-    command
-        .arg("-c")
-        .arg(cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg(cmd);
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    let Ok(child) = command.spawn() else {
-        return String::new();
-    };
-    crate::complete::spawn_with_timeout(child, 8192)
+    crate::complete::spawn_with_timeout(&mut command, 8192)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default()
 }

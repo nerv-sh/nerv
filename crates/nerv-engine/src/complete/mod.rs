@@ -3487,13 +3487,28 @@ const GENERATOR_MAX_BYTES: u64 = 256 * 1024;
 /// `buf_cap` sets the initial Vec capacity; pick the rough expected
 /// payload size to avoid reallocs (8 KB for line-shaped Fig
 /// generators, 64 KB for blob payloads like `cargo metadata`).
+///
+/// Spawns `command` itself — stdin null, stdout piped, stderr null — in
+/// its own process group, so the timeout kills what `sh -c` forked too
+/// (a pipeline's `aws … | head`), not only the direct child. A killed
+/// direct child alone leaves the grandchild holding the stdout pipe, and
+/// the reader thread with it.
 pub(crate) fn spawn_with_timeout(
-    mut child: std::process::Child,
+    command: &mut std::process::Command,
     buf_cap: usize,
 ) -> Option<Vec<u8>> {
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::Duration;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -3507,11 +3522,27 @@ pub(crate) fn spawn_with_timeout(
             Some(buf)
         }
         Err(_) => {
-            let _ = child.kill();
+            kill_group(&mut child);
             let _ = child.wait();
             None
         }
     }
+}
+
+/// SIGKILL the process group [`spawn_with_timeout`] put `child` at the
+/// head of. The child is not yet reaped, so its pid — the group id —
+/// cannot have been reused. Falls back to killing the child alone if the
+/// group signal fails.
+fn kill_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `killpg` only sends a signal. `pgid` is our own
+        // unreaped child, spawned with `process_group(0)`, so the group
+        // holds that child and what it forked — never the daemon.
+        if unsafe { libc::killpg(pgid, libc::SIGKILL) } == 0 {
+            return;
+        }
+    }
+    let _ = child.kill();
 }
 
 /// Cap unbounded `git log` / `git rev-list` history walks so they stay
@@ -3545,7 +3576,7 @@ fn cap_git_history(script: &[String]) -> Vec<String> {
 }
 
 fn execute_template_generator(script: &[String], cwd: Option<&Path>) -> Option<Vec<String>> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     if script.is_empty() {
         return None;
     }
@@ -3563,19 +3594,14 @@ fn execute_template_generator(script: &[String], cwd: Option<&Path>) -> Option<V
     let bin = capped.first()?;
     let args = &capped[1..];
     let mut command = Command::new(bin);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.args(args);
     // Spawn in the client shell's cwd so cwd-sensitive generators (git
     // branch/log/remote, …) reflect the user's repo, not nervd's process
     // directory (§4 IPC cwd invariant). None → inherit the daemon cwd.
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    let child = command.spawn().ok()?;
-    let buf = spawn_with_timeout(child, 8192)?;
+    let buf = spawn_with_timeout(&mut command, 8192)?;
     // Don't gate on exit status alone — many Fig generators run
     // `find $i ...` over `$PATH`-derived dirs that may not all exist,
     // so the script exits non-zero on the missing-path case even
@@ -3635,14 +3661,7 @@ fn cached_script_raw(script: &[String]) -> Option<String> {
 /// [`CARGO_METADATA_CACHE`] store. Spawn failure, timeout and empty
 /// output are all `None` (memoized as a miss).
 fn run_blob(mut command: std::process::Command) -> Option<Vec<String>> {
-    use std::process::Stdio;
-    let child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let buf = spawn_with_timeout(child, 65_536)?;
+    let buf = spawn_with_timeout(&mut command, 65_536)?;
     if buf.is_empty() {
         return None;
     }
@@ -6113,32 +6132,61 @@ region = us-east-1
     /// no zombie by construction).
     #[test]
     fn spawn_with_timeout_kills_overrunning_child() {
-        use std::process::{Command, Stdio};
+        use std::process::Command;
         use std::time::{Duration, Instant};
         let start = Instant::now();
-        let child = Command::new("sh")
-            .args(["-c", "sleep 5"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("sh is available in test env");
-        assert!(spawn_with_timeout(child, 8192).is_none());
+        assert!(spawn_with_timeout(Command::new("sh").args(["-c", "sleep 5"]), 8192).is_none());
         assert!(
             start.elapsed() < Duration::from_secs(3),
             "overrunner not killed promptly"
         );
     }
 
+    /// Slice 03 (perf A, item 6): a timeout kills the whole process group,
+    /// not just `sh` — a grandchild holding the stdout pipe would
+    /// otherwise outlive it along with the reader thread. The test reads
+    /// the grandchild's pid from a file and waits for it to vanish.
+    #[test]
+    fn timeout_kills_process_group() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("pid");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            pid_file.display()
+        ));
+        assert!(spawn_with_timeout(&mut command, 8192).is_none());
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("sh wrote the grandchild pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        let stop = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only probes whether the pid exists.
+        let alive = || unsafe { libc::kill(pid, 0) } == 0;
+        while alive() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = alive();
+        if survived {
+            // SAFETY: the pid is the test's own `sleep`; don't leak it.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(!survived, "the grandchild outlived the generator timeout");
+    }
+
     /// A generator emitting fast output must not fill the daemon heap:
     /// the capture stays bounded even when the child writes megabytes.
     #[test]
     fn spawn_with_timeout_bounds_fast_output() {
-        use std::process::{Command, Stdio};
-        let child = Command::new("sh")
-            .args(["-c", "head -c 1000000 /dev/zero"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("sh is available in test env");
-        let buf = spawn_with_timeout(child, 8192).expect("a fast producer is captured");
+        use std::process::Command;
+        let buf = spawn_with_timeout(
+            Command::new("sh").args(["-c", "head -c 1000000 /dev/zero"]),
+            8192,
+        )
+        .expect("a fast producer is captured");
         assert!(
             buf.len() <= 256 * 1024,
             "unbounded generator capture: {} bytes",
