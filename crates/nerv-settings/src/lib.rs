@@ -254,7 +254,7 @@ pub trait JsonStore: Sized {
                     if path.exists() {
                         // Nanoseconds, not seconds: two heals in one second
                         // must not overwrite the first backup.
-                        let secs = std::time::SystemTime::now()
+                        let nanos = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_nanos())
                             .unwrap_or(0);
@@ -262,7 +262,7 @@ pub trait JsonStore: Sized {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "settings.json".into());
-                        let aside = path.with_file_name(format!("{name}.bad-{secs}"));
+                        let aside = path.with_file_name(format!("{name}.bad-{nanos}"));
                         if let Err(rename_err) = fs::rename(&path, &aside) {
                             error!(%rename_err, "Failed to move the unreadable settings file aside");
                             return Err(err);
@@ -474,6 +474,33 @@ mod tests {
             "{ \"pty.enabled\": true,"
         );
         assert_eq!(std::fs::read_to_string(&path).expect("healed file"), "{}");
+    }
+
+    /// Two heals back to back (well inside one second) keep two backups:
+    /// a seconds-resolution name let the second overwrite the first.
+    #[test]
+    fn settings_heal_keeps_backup_per_heal() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let _home = HomeGuard::set(home.path());
+        let path = OldSettings::path().expect("settings path");
+        let dir = path.parent().expect("settings dir").to_path_buf();
+        std::fs::create_dir_all(&dir).expect("settings dir");
+        for body in ["{ first", "{ second"] {
+            std::fs::write(&path, body).expect("corrupt settings");
+            assert!(OldSettings::load_into_global().is_err());
+        }
+        let mut backups: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.bad-")
+            })
+            .map(|e| std::fs::read_to_string(e.path()).expect("backup"))
+            .collect();
+        backups.sort();
+        assert_eq!(backups, ["{ first", "{ second"]);
     }
 
     /// A corrupt settings file fails `load` but `load_into_global`
