@@ -23,7 +23,7 @@ const completionSpec: Fig.Spec = {
 
 **문제**: `generators` 필드는 *실행 시점* 에 자식 프로세스 (예: `git branch --list`) 를 호출해 후보를 가져오는 코드. 정적 추출 불가.
 
-**v1.0 결정**: 정적으로 추출 가능한 부분 (서브커맨드 / 플래그) 은 JSON 으로 직렬화. 동적 generator 는 **런타임에 실행** — Tier B (정적 shell command, 예 `git branch --list`) 는 엔진이 직접 spawn (800ms timeout + TTL 5s/60s adaptive + 50ms sync window, LRU 64 cache), well-known Tier C (kubectl/docker/aws/npm scripts/filepaths) 는 signature recognizer 로 Rust-native 회복. closure-only tail 은 `--features quickjs` 게이트 (출시 바이너리 동봉).
+**v1.0 결정**: 정적으로 추출 가능한 부분 (서브커맨드 / 플래그) 은 JSON 으로 직렬화. 동적 generator 는 **런타임에 실행** — Tier B (정적 shell command, 예 `git branch --list`) 는 엔진이 직접 spawn (800ms timeout — 넘으면 process group 째 kill + TTL 5s/60s adaptive + 50ms sync window + stale-while-revalidate, LRU 64 cache), well-known Tier C (kubectl/docker/aws/npm scripts/filepaths) 는 signature recognizer 로 Rust-native 회복. closure-only tail 은 `--features quickjs` 게이트 (출시 바이너리 동봉) — 같은 비동기 캐시 경로(`cached_arm`)로 돌고, 입력 중 토큰이 한 글자 길어지면 직전 토큰의 결과를 바로 보여 준다.
 
 > **갱신 (v1.4)**: 초기 v0.5.1 설계는 동적 인자를 manifest `limited_args` 로 *마킹* 만 하고 사용자에겐 §5.1 "직접 입력하세요" 힌트를 띄울 계획이었다. M1 에서 Tier B 직접 실행 + recognizer 회복이 동적완성을 실제로 작동시키면서 이 마킹/힌트 메커니즘 (`limited_args` / `Response::DynamicHint` / `LimitedArg`) 은 **폐기 + 코드 삭제** 됐다. 아래 본문의 `limited_args` / §5.1 힌트 언급은 역사적 설계 기록 — 현 manifest 스키마 v2 에는 `limited_args` 필드가 없다.
 

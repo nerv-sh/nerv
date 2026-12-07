@@ -3890,11 +3890,44 @@ fn build_aws_list_command(
 // Well-known generator: package.json scripts (npm/yarn/pnpm/bun/rushx/nr)
 // ---------------------------------------------------------------------------
 
-type PackageJsonCacheMap =
-    HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<(String, String)>)>;
+/// Per-file cache keyed on mtime, behind [`read_mtime_cached`].
+pub(super) type MtimeCache<T> = std::sync::Mutex<HashMap<PathBuf, (std::time::SystemTime, T)>>;
 
-static PACKAGE_JSON_CACHE: std::sync::LazyLock<std::sync::Mutex<PackageJsonCacheMap>> =
+/// Parsed `package.json` files, shared by the scripts and deps generators.
+static PACKAGE_JSON_CACHE: std::sync::LazyLock<MtimeCache<std::sync::Arc<serde_json::Value>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Read and parse `path` through `cache`, keyed on its mtime: the same
+/// mtime answers from the cache without reading the file; a new one is a
+/// rewrite, so read and parse again. A file that fails to parse is not
+/// cached.
+pub(super) fn read_mtime_cached<T: Clone>(
+    cache: &MtimeCache<T>,
+    path: &Path,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Option<T> {
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    if let Ok(map) = cache.lock() {
+        if let Some((stamp, value)) = map.get(path) {
+            if *stamp == mtime {
+                return Some(value.clone());
+            }
+        }
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value = parse(&raw)?;
+    if let Ok(mut map) = cache.lock() {
+        map.insert(path.to_path_buf(), (mtime, value.clone()));
+    }
+    Some(value)
+}
+
+/// The parsed `package.json` at `path`, re-read only when it is rewritten.
+fn package_json_value(path: &Path) -> Option<std::sync::Arc<serde_json::Value>> {
+    read_mtime_cached(&PACKAGE_JSON_CACHE, path, |raw| {
+        serde_json::from_str(raw).ok().map(std::sync::Arc::new)
+    })
+}
 
 /// Walk up from CWD until a `package.json` is found, parse it, and
 /// return its `scripts` entries as `(name, command)`. Cached per file
@@ -3908,26 +3941,13 @@ fn package_json_scripts(cwd: Option<&std::path::Path>) -> Option<Vec<(String, St
 }
 
 fn package_json_scripts_in(start: &std::path::Path) -> Option<Vec<(String, String)>> {
-    let path = find_package_json(start)?;
-    let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
-    if let Ok(cache) = PACKAGE_JSON_CACHE.lock() {
-        if let Some((stamp, scripts)) = cache.get(&path) {
-            if *stamp == mtime {
-                return Some(scripts.clone());
-            }
-        }
-    }
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let v = package_json_value(&find_package_json(start)?)?;
     let scripts_obj = v.get("scripts")?.as_object()?;
     let mut scripts: Vec<(String, String)> = scripts_obj
         .iter()
         .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
         .collect();
     scripts.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Ok(mut cache) = PACKAGE_JSON_CACHE.lock() {
-        cache.insert(path, (mtime, scripts.clone()));
-    }
     Some(scripts)
 }
 
@@ -3939,9 +3959,7 @@ fn package_json_deps(cwd: Option<&std::path::Path>) -> Option<Vec<(String, &'sta
     let start = cwd
         .map(std::path::Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())?;
-    let path = find_package_json(&start)?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let v = package_json_value(&find_package_json(&start)?)?;
     let mut out: Vec<(String, &'static str)> = Vec::new();
     for (key, label) in &[
         ("dependencies", "dependency"),
@@ -4133,7 +4151,7 @@ use self::aws::parse_aws_profiles;
 #[cfg(test)]
 use self::filepaths::{DIR_SUMMARY_ROWS, dir_summary, filepaths_at, human_size};
 #[cfg(test)]
-use self::zoxide::{z_history_file, zoxide_via_z_file};
+use self::zoxide::{z_file_rows, z_history_file, zoxide_via_z_file};
 
 /// ASCII case-insensitive prefix test for filename completion. Non-ASCII
 /// bytes compare exactly, so UTF-8 names stay correct; only ASCII letters
@@ -6087,6 +6105,87 @@ region = us-east-1
         assert!(scripts.iter().any(|(n, _)| n == "lint"));
         assert!(package_json_scripts(Some(&tmp.join("lonely"))).is_none());
         fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Slice 04 (perf A, item 4): a big directory lists every row, in the
+    /// same order, but only the leading rows pay a `stat` for their size —
+    /// the daemon shows at most 500 rows (`MAX_SUGGESTIONS`).
+    #[test]
+    fn listing_reads_bounded_filepaths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let total = 505;
+        for i in 0..total {
+            std::fs::write(dir.path().join(format!("f{i:04}")), b"x").unwrap();
+        }
+        let rows = filepaths_at(Some(dir.path()), "", false).expect("listing");
+        assert_eq!(rows.len(), total, "every row stays");
+        let names: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "order unchanged");
+        assert!(
+            rows[..500].iter().all(|r| r.2.is_some()),
+            "leading rows keep their size"
+        );
+        assert!(
+            rows[500..].iter().all(|r| r.2.is_none()),
+            "rows past the shown window must not be stat'ed"
+        );
+    }
+
+    /// Slice 04 (perf A, item 7): `package_json_deps` re-reads the file
+    /// only when its mtime moves, like `package_json_scripts`.
+    #[test]
+    fn listing_reads_bounded_package_json_deps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("package.json");
+        std::fs::write(&pkg, r#"{"dependencies":{"alpha":"1"}}"#).unwrap();
+        let stamp = std::fs::metadata(&pkg).unwrap().modified().unwrap();
+        let names = |deps: Option<Vec<(String, &'static str)>>| {
+            deps.unwrap_or_default()
+                .into_iter()
+                .map(|d| d.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(package_json_deps(Some(dir.path()))), ["alpha"]);
+        // Same mtime: the cached parse answers, the file is not re-read.
+        std::fs::write(&pkg, r#"{"dependencies":{"beta":"1"}}"#).unwrap();
+        let f = std::fs::File::options().write(true).open(&pkg).unwrap();
+        f.set_modified(stamp).unwrap();
+        assert_eq!(names(package_json_deps(Some(dir.path()))), ["alpha"]);
+        // A newer mtime is a rewrite: re-read.
+        f.set_modified(stamp + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(names(package_json_deps(Some(dir.path()))), ["beta"]);
+    }
+
+    /// Slice 04 (perf A, item 7): the zsh-z `~/.z` fallback re-reads the
+    /// file only when its mtime moves.
+    #[test]
+    fn listing_reads_bounded_z_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let z = dir.path().join("z");
+        std::fs::write(&z, "/home/u/alpha|3|1700000000\n").unwrap();
+        let stamp = std::fs::metadata(&z).unwrap().modified().unwrap();
+        let paths = || {
+            z_file_rows(&z)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(), ["/home/u/alpha"]);
+        std::fs::write(&z, "/home/u/beta|3|1700000000\n").unwrap();
+        let f = std::fs::File::options().write(true).open(&z).unwrap();
+        f.set_modified(stamp).unwrap();
+        assert_eq!(
+            paths(),
+            ["/home/u/alpha"],
+            "same mtime answers from the cache"
+        );
+        f.set_modified(stamp + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(paths(), ["/home/u/beta"], "a newer mtime re-reads");
     }
 
     /// `zoxide_via_z_file` parses `path|score|time` rows; a missing file

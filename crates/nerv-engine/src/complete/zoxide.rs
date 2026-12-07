@@ -94,9 +94,24 @@ fn zoxide_via_command() -> Option<Vec<(String, String, f64)>> {
 }
 
 pub(super) fn zoxide_via_z_file() -> Option<Vec<(String, String, f64)>> {
-    let path = z_history_file()?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let mut rows: Vec<(String, String, f64)> = Vec::new();
+    z_file_rows(&z_history_file()?)
+}
+
+type ZRow = (String, String, f64);
+
+/// Parsed zsh-z files, keyed on mtime.
+static Z_FILE_CACHE: std::sync::LazyLock<super::MtimeCache<Vec<ZRow>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The rows of the zsh-z file at `path`, re-read only when it is
+/// rewritten — the fallback runs on every `z` keystroke when the
+/// `zoxide` binary is missing.
+pub(super) fn z_file_rows(path: &std::path::Path) -> Option<Vec<ZRow>> {
+    super::read_mtime_cached(&Z_FILE_CACHE, path, parse_z_file)
+}
+
+fn parse_z_file(raw: &str) -> Option<Vec<ZRow>> {
+    let mut rows: Vec<ZRow> = Vec::new();
     for line in raw.lines() {
         // zsh-z / z.sh format: "<path>|<score>|<unixtime>".
         let mut parts = line.splitn(3, '|');

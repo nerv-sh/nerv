@@ -55,9 +55,8 @@ pub(super) fn filepaths_at(
     };
     let resolved = resolve_filepaths_root(cwd, dir_part)?;
     let entries = std::fs::read_dir(&resolved).ok()?;
-    // Each row with, for a plain directory, the path its summary is read
-    // from once the order is known.
-    let mut out: Vec<(FilepathRow, Option<std::path::PathBuf>)> = Vec::new();
+    // Each row with the detail it still needs once the order is known.
+    let mut out: Vec<(FilepathRow, Detail)> = Vec::new();
     for e in entries.flatten() {
         let name_os = e.file_name();
         let Some(name) = name_os.to_str() else {
@@ -80,11 +79,7 @@ pub(super) fn filepaths_at(
         let display = format!("{name}{trailing}");
         let is_symlink = ft.map(|t| t.is_symlink()).unwrap_or(false);
         let summarized = is_dir && !is_symlink;
-        let desc = if summarized {
-            Some("dir".to_string())
-        } else {
-            filepaths_desc(&e, is_symlink)
-        };
+        let desc = summarized.then(|| "dir".to_string());
         // Per-row icon: 🔗 for symlinks (checked first; a symlink
         // pointing at a dir still gets the link glyph), 📁 for
         // dirs, 📄 for regular files. All 4-byte UTF-8, pass
@@ -96,10 +91,12 @@ pub(super) fn filepaths_at(
         } else {
             Some("📄".to_string())
         };
-        out.push((
-            (insertion, display, desc, icon),
-            summarized.then(|| e.path()),
-        ));
+        let detail = if summarized {
+            Detail::Summary(e.path())
+        } else {
+            Detail::Describe(e.path(), is_symlink)
+        };
+        out.push(((insertion, display, desc, icon), detail));
     }
     // Offer `.` and `..` once the user has typed a leading dot —
     // `open .`, `idea .`, `cd ..`. read_dir never yields these two, and
@@ -119,7 +116,7 @@ pub(super) fn filepaths_at(
                     Some(desc.to_string()),
                     Some(FOLDER_ICON.to_string()),
                 ),
-                None,
+                Detail::Fixed,
             ));
         }
     }
@@ -135,16 +132,42 @@ pub(super) fn filepaths_at(
     let mut summarized = 0;
     Some(
         out.into_iter()
-            .map(|(mut row, dir)| {
-                if let Some(dir) = dir.filter(|_| summarized < DIR_SUMMARY_ROWS) {
-                    summarized += 1;
-                    row.2 = Some(dir_summary(&dir));
+            .enumerate()
+            .map(|(i, (mut row, detail))| {
+                match detail {
+                    Detail::Summary(dir) if summarized < DIR_SUMMARY_ROWS => {
+                        summarized += 1;
+                        row.2 = Some(dir_summary(&dir));
+                    }
+                    Detail::Describe(path, is_symlink) if i < FILE_DESC_ROWS => {
+                        row.2 = filepaths_desc(&path, is_symlink);
+                    }
+                    _ => {}
                 }
                 row
             })
             .collect(),
     )
 }
+
+/// What a listing row still needs once the order is known — each costs a
+/// syscall, so only the leading rows pay it.
+enum Detail {
+    /// A plain directory: its item count ([`dir_summary`]).
+    Summary(std::path::PathBuf),
+    /// A file or symlink: its size or target ([`filepaths_desc`]).
+    Describe(std::path::PathBuf, bool),
+    /// `.` / `..`: described already.
+    Fixed,
+}
+
+/// How many leading rows of a listing get a size or symlink target
+/// ([`filepaths_desc`], one `lstat` or `readlink` each). The daemon
+/// replies with at most 500 rows (`MAX_SUGGESTIONS` in nerv-daemon) after
+/// frecency ranking, so only a frecent row from deep in a huge listing
+/// shows without its size — and a 20 000-file directory no longer pays
+/// 20 000 stats per keystroke.
+pub(super) const FILE_DESC_ROWS: usize = 500;
 
 /// How many leading directories of a listing get an item count
 /// ([`dir_summary`], one `read_dir` each); the rest say `dir`. Directories
@@ -156,14 +179,15 @@ pub(super) fn filepaths_at(
 pub(super) const DIR_SUMMARY_ROWS: usize = 16;
 /// The description of a row that is not a plain directory — those are
 /// summarized by [`filepaths_at`] once it knows which rows lead.
-fn filepaths_desc(entry: &std::fs::DirEntry, is_symlink: bool) -> Option<String> {
+fn filepaths_desc(path: &std::path::Path, is_symlink: bool) -> Option<String> {
     if is_symlink {
-        if let Ok(target) = std::fs::read_link(entry.path()) {
+        if let Ok(target) = std::fs::read_link(path) {
             return Some(format!("→ {}", target.display()));
         }
         return Some("symlink".into());
     }
-    let meta = entry.metadata().ok()?;
+    // lstat, like `DirEntry::metadata`: the row's own size.
+    let meta = std::fs::symlink_metadata(path).ok()?;
     Some(human_size(meta.len()))
 }
 
