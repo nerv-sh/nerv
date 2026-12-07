@@ -172,22 +172,29 @@ pub fn execute_debug(
 }
 
 /// Characters that make `sh -c` do more than run one command with its
-/// arguments: separators, pipes, substitution, redirection, quoting and
-/// escapes. Line breaks and other controls are caught by `is_control`.
-const SHELL_SYNTAX: &[char] = &[';', '&', '|', '`', '$', '<', '>', '(', ')', '\\', '\'', '"'];
+/// arguments: separators, pipes, substitution, redirection, quoting,
+/// escapes, globs, braces and comments. Line breaks and other controls
+/// are caught by `is_control`.
+const SHELL_SYNTAX: &[char] = &[
+    ';', '&', '|', '`', '$', '<', '>', '(', ')', '\\', '\'', '"', '*', '?', '[', ']', '{', '}', '#',
+];
 
-/// Whether `cmd` carries a token the user typed that holds shell syntax.
-/// Vendor closures build their command by string interpolation (`aws ecs
-/// list-tasks --cluster ${param}`), so such a token would run as shell
-/// code at completion time, before the user pressed Enter — even from a
-/// pasted line. Only the user's text is judged: the spec's own command
-/// may use any syntax. The call then answers empty, a soft failure the
-/// closure already handles.
+/// Whether `cmd` may carry shell syntax the user typed. Vendor closures
+/// build their command by string interpolation (`aws ecs list-tasks
+/// --cluster ${param}`), often from a piece of the token (aws s3 cuts it
+/// at the last `/`), so such syntax would run as shell code at completion
+/// time, before the user pressed Enter — even from a pasted line.
+///
+/// Fail-closed: when a token holds a shell-syntax char and the command
+/// holds that same char anywhere, the call is refused — whether the
+/// closure pasted the whole token, a slice of it, or the spec's own text
+/// happens to use the char. The call then answers empty, a soft failure
+/// the closure already handles. Commands built from plain tokens run.
 fn interpolates_shell_syntax(cmd: &str, tokens: &[String]) -> bool {
     tokens.iter().any(|t| {
         t.chars()
-            .any(|c| SHELL_SYNTAX.contains(&c) || c.is_control())
-            && cmd.contains(t.as_str())
+            .filter(|&c| SHELL_SYNTAX.contains(&c) || c.is_control())
+            .any(|c| cmd.contains(c))
     })
 }
 
@@ -485,6 +492,23 @@ mod tests {
             );
             assert!(!marker.exists(), "the token ran as shell code: {evil}");
         }
+    }
+
+    /// aws s3 cuts the token at its last `/` before interpolating it, so
+    /// the whole token never appears in the command — the guard must
+    /// still refuse.
+    #[test]
+    fn tier_c_token_guard_refuses_a_slice_of_the_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("pwn");
+        let src = r#"(async () => { const t = globalThis.__nerv_tokens; const last = t[t.length - 1]; const o = await executeShellCommand("echo " + last.slice(0, last.lastIndexOf("/") + 1)); return [o.trim() || "empty"]; })()"#;
+        let evil = format!("s3://b/x;touch '{}';/a", marker.display());
+        let tokens = vec!["aws".to_string(), evil];
+        assert_eq!(
+            execute_custom_source(src, &tokens, None),
+            Some(vec!["empty".to_string()])
+        );
+        assert!(!marker.exists(), "a slice of the token ran as shell code");
     }
 
     /// A token without shell syntax still reaches the command.

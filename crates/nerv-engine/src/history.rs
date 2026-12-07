@@ -310,7 +310,9 @@ impl Aggregates {
         }
         stat.last = stat.last.max(e.ts);
         stat.key = stat.frecency_key();
-        stat.no_ghost = e.command.contains(['\n', '\t']);
+        // A ghost is inserted whole: never one with a newline, a tab or
+        // any other char the widget would show as `?`.
+        stat.no_ghost = !crate::wire::is_safe_insertion(&e.command);
         if !e.cwd.is_empty() {
             stat.in_dirs = stat.in_dirs.saturating_add(1);
             let cwd = self.intern(&e.cwd);
@@ -1340,6 +1342,13 @@ mod tests {
         assert_eq!(store.ghost("echo m", "/", ""), None);
         store.record(at("printf 'a\tb'", "/", "", NOW)).unwrap();
         assert_eq!(store.ghost("printf", "/", ""), None);
+        // Nor one with a terminal control: it would be inserted as `?`.
+        store.record(at("echo \x1b]0;x\x07", "/", "", NOW)).unwrap();
+        assert_eq!(store.ghost("echo ", "/", ""), None);
+        for _ in 0..3 {
+            store.record(at("echo \x1b[2J", "/", "cd q", NOW)).unwrap();
+        }
+        assert_eq!(store.predict("cd q", "/"), None);
     }
 
     /// A refused line falls through to the next best, and the caller is

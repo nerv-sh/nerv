@@ -47,13 +47,34 @@ pub fn wire_field(s: &str) -> String {
 
 /// Whether `c` must never reach the widget or a terminal as itself: a
 /// control character — C0 (ESC, BEL, NUL, the unit separator the socket
-/// frames with), DEL, or C1 (the one-byte CSI `U+009B`) — or a bidi
-/// control that reorders what the user sees (`evil\u{202e}txt.exe`).
+/// frames with), DEL, or C1 (the one-byte CSI `U+009B`) — a bidi
+/// control that reorders what the user sees (`evil\u{202e}txt.exe`), or
+/// an invisible format, separator or filler char that makes two names
+/// look alike (`main` and `main\u{200b}`): Unicode Cf, Zl, Zp, the
+/// Hangul fillers and the variation selectors.
 pub fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200e}' | '\u{200f}' | '\u{61c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            '\u{ad}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
         )
 }
 
@@ -190,6 +211,9 @@ pub fn complete_output(resp: Response, compsys: bool, ghost: bool) -> CompleteOu
         if let Response::Suggestions { ghost: Some(g), .. }
         | Response::Empty { ghost: Some(g), .. } = &resp
         {
+            // An older daemon did not judge its ghost: one holding a
+            // control char is "no match", not a substituted line.
+            let g = if is_safe_insertion(g) { g.as_str() } else { "" };
             out.lines.push(ghost_line(g));
         }
     }
@@ -200,7 +224,11 @@ pub fn complete_output(resp: Response, compsys: bool, ghost: bool) -> CompleteOu
             unspecced,
             ..
         } => {
-            out.lines.extend(items.iter().map(wire_line));
+            // The daemon sanitises its reply, but this also renders one
+            // from a daemon that predates that: drop unsafe insertions
+            // here too rather than insert their `?` spelling.
+            out.lines
+                .extend(sanitize_suggestions(items).iter().map(wire_line));
             complete_exit_code(token_complete, unspecced, compsys)
         }
         Response::Empty {
@@ -649,6 +677,38 @@ mod tests {
             ..Suggestion::default()
         });
         assert!(!row.contains('\x1f'), "{row:?}");
+    }
+
+    /// Invisible format and separator chars show as `?` too, so two
+    /// names never look alike.
+    #[test]
+    fn sanitize_wire_field_neutralizes_invisible_chars() {
+        assert_eq!(
+            wire_field("main\u{200b}|\u{feff}a\u{2028}b\u{ad}c\u{e0041}d\u{3164}e"),
+            "main?|?a?b?c?d?e"
+        );
+    }
+
+    /// A reply from a daemon that predates the boundary is still
+    /// rendered safe: its unsafe rows dropped, its unsafe ghost no match.
+    #[test]
+    fn sanitize_complete_output_judges_an_old_reply() {
+        let row = |s: &str| Suggestion {
+            insertion: s.into(),
+            display: s.into(),
+            ..Suggestion::default()
+        };
+        let out = complete_output(
+            Response::Suggestions {
+                items: vec![row("safe"), row("w\nid")],
+                token_complete: false,
+                unspecced: false,
+                ghost: Some("echo \x1b]0;x\x07".into()),
+            },
+            false,
+            true,
+        );
+        assert_eq!(out.lines, ["\x1fghost\t", "safe\tsafe\t\t\t"]);
     }
 
     /// Ordinary text passes untouched: Hangul, emoji icons, punctuation.
