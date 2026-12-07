@@ -32,14 +32,70 @@ use crate::{Request, Response, Suggestion};
 /// Field separator of a text request.
 pub const US: char = '\x1f';
 
-/// Collapse tab/newline/CR to a space. The row format is tab-separated
-/// with one suggestion per line, so a stray tab or newline in ANY field
-/// (a generator that echoes `git remote -v`'s `origin\t<url>`, a spec
-/// with a multi-line description, …) shifts every field after it and
-/// tears the popup box. Sanitising every field at the wire boundary makes
-/// the format robust no matter what a generator returns.
+/// Collapse tab/newline/CR to a space and show every other unsafe char
+/// as `?` ([`display_text`]). The row format is tab-separated with one
+/// suggestion per line, so a stray tab or newline in ANY field (a
+/// generator that echoes `git remote -v`'s `origin\t<url>`, a spec with
+/// a multi-line description, …) shifts every field after it and tears the
+/// popup box; a unit separator would forge the `\x1fend` / `\x1fghost`
+/// lines, and an escape would reach the terminal when the widget prints
+/// the row. Sanitising every field at the wire boundary makes the format
+/// robust no matter what a generator returns.
 pub fn wire_field(s: &str) -> String {
-    s.replace(['\t', '\n', '\r'], " ")
+    display_text(s)
+}
+
+/// Whether `c` must never reach the widget or a terminal as itself: a
+/// control character — C0 (ESC, BEL, NUL, the unit separator the socket
+/// frames with), DEL, or C1 (the one-byte CSI `U+009B`) — or a bidi
+/// control that reorders what the user sees (`evil\u{202e}txt.exe`).
+pub fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200e}' | '\u{200f}' | '\u{61c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Text from outside — file names, spec fields, generator output,
+/// history — made safe to show: tab, newline and CR become a space (the
+/// row format), every other [`is_unsafe_char`] becomes `?`, as `ls`
+/// shows an unprintable name. Removing them instead would make two names
+/// look alike.
+pub fn display_text(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\t' | '\n' | '\r' => ' ',
+            c if is_unsafe_char(c) => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// Whether `s` may be put on a command line — inserted by the widget or
+/// written to the shell's stdin by PTY mode. Text holding an
+/// [`is_unsafe_char`] may not: a newline runs what follows it, an escape
+/// drives the terminal, and a substituted spelling names another file.
+pub fn is_safe_insertion(s: &str) -> bool {
+    !s.chars().any(is_unsafe_char)
+}
+
+/// A reply's rows made safe for every client: a row whose insertion is
+/// not [`is_safe_insertion`] is dropped, and the rest show their display,
+/// description and icon through [`display_text`]. The daemon applies it
+/// once, where both the JSON reply (PTY mode) and the text rows (the zsh
+/// widget) are built.
+pub fn sanitize_suggestions(items: Vec<Suggestion>) -> Vec<Suggestion> {
+    items
+        .into_iter()
+        .filter(|s| is_safe_insertion(&s.insertion))
+        .map(|mut s| {
+            s.display = display_text(&s.display);
+            s.description = s.description.map(|d| display_text(&d));
+            s.icon = s.icon.map(|i| display_text(&i));
+            s
+        })
+        .collect()
 }
 
 /// The popup footer shows a single clamped line, so shipping a full
@@ -573,5 +629,39 @@ mod tests {
         };
         assert_eq!(derived(true), 5);
         assert_eq!(derived(false), EXIT_SPEC_LOADING);
+    }
+
+    /// Slice 01 (security A, items 8–10): a text field never carries a
+    /// terminal control, a bidi override or the unit separator to the
+    /// widget — each becomes `?`, as `ls` shows them. Tab, newline and
+    /// CR still collapse to a space.
+    #[test]
+    fn sanitize_wire_field_neutralizes_controls() {
+        assert_eq!(
+            wire_field("a\x1b]0;pwn\x07b\x1fend\u{9b}c\u{202e}d\0e\x7f"),
+            "a?]0;pwn?b?end?c?d?e?"
+        );
+        assert_eq!(wire_field("a\tb\nc\rd"), "a b c d");
+        // A forged end line cannot start a row.
+        let row = wire_line(&Suggestion {
+            insertion: "\x1fend".into(),
+            display: "\x1fghost".into(),
+            ..Suggestion::default()
+        });
+        assert!(!row.contains('\x1f'), "{row:?}");
+    }
+
+    /// Ordinary text passes untouched: Hangul, emoji icons, punctuation.
+    #[test]
+    fn sanitize_wire_field_keeps_ordinary_text() {
+        for s in [
+            "한글 파일.txt",
+            "📁",
+            "--flag=value",
+            "s3://bucket/dir/",
+            "→ /usr/bin",
+        ] {
+            assert_eq!(wire_field(s), s);
+        }
     }
 }

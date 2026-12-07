@@ -1040,6 +1040,10 @@ fn engine_complete_paths(
         history_words = extra.iter().map(|s| s.insertion.clone()).collect();
         result.items.extend(extra);
     }
+    // The one exit every reply takes, JSON (PTY mode) and text rows (the
+    // widget) alike: no row carries a terminal control, a bidi override
+    // or the socket's unit separator, and none inserts one.
+    result.items = wire::sanitize_suggestions(std::mem::take(&mut result.items));
     if result.items.is_empty() {
         return (
             Response::Empty {
@@ -1124,6 +1128,13 @@ fn attach_ghost(
                         || exists(&leading_word(line[word_at + len..].trim_start()).0, false)))
         })
         .unwrap_or_default();
+    // A ghost is inserted whole, so one holding a control char is no
+    // match rather than a substituted line.
+    let found = if wire::is_safe_insertion(&found) {
+        found
+    } else {
+        String::new()
+    };
     if let Response::Suggestions { ghost, .. } | Response::Empty { ghost, .. } = resp {
         *ghost = Some(found);
     }
@@ -2300,6 +2311,78 @@ mod tests {
         };
         let words: Vec<&str> = items.iter().map(|s| s.insertion.as_str()).collect();
         assert_eq!(words, ["commit", "checkout", "cherry"]);
+    }
+
+    /// Slice 01 (security A, items 8–10): text from outside — file names,
+    /// a spec's description — reaches the reply with every terminal
+    /// control, bidi override and unit separator replaced by `?`, and a
+    /// row whose insertion carries one is dropped: inserting a substituted
+    /// name would name another file.
+    #[test]
+    fn untrusted_text_never_reaches_the_reply() {
+        let specs = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            specs.path().join("cat.json"),
+            r#"{"name":"cat","args":[{"name":"file","template":"filepaths","is_variadic":true}]}"#,
+        )
+        .expect("write spec");
+        std::fs::write(
+            specs.path().join("tool.json"),
+            r#"{"name":"tool","subcommands":[{"name":"go","description":"\u001b]0;pwn\u0007 desc\u202e"}]}"#,
+        )
+        .expect("write spec");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in [
+            "safe.txt",
+            "x\x1b]0;pwn\x07",
+            "y\x1fend",
+            "z\u{202e}txt.exe",
+            "w\nid",
+        ] {
+            std::fs::write(dir.path().join(name), "").expect("write file");
+        }
+        let here = dir.path().to_string_lossy().into_owned();
+        let registry = SpecRegistry::at_dir(specs.path());
+        let unsafe_char = |c: char| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        };
+        let rows = |line: &str| {
+            let resp = engine_complete(
+                &registry,
+                Ranking {
+                    frecency: &FrecencyStore::empty(),
+                    history: None,
+                    prev: "",
+                },
+                None,
+                line,
+                line.chars().count(),
+                Some(&here),
+                MatchMode::default(),
+            );
+            let Response::Suggestions { items, .. } = resp else {
+                panic!("expected rows for {line:?}, got {resp:?}");
+            };
+            items
+        };
+        let files = rows("cat ");
+        let names: Vec<&str> = files.iter().map(|s| s.insertion.as_str()).collect();
+        assert_eq!(
+            names,
+            ["safe.txt"],
+            "rows naming a control-char file are dropped"
+        );
+        let go = rows("tool ");
+        for s in files.iter().chain(&go) {
+            for field in [&s.insertion, &s.display]
+                .into_iter()
+                .chain(s.description.as_ref())
+                .chain(s.icon.as_ref())
+            {
+                assert!(!field.chars().any(unsafe_char), "{field:?} in {s:?}");
+            }
+        }
+        assert_eq!(go[0].description.as_deref(), Some("?]0;pwn? desc?"));
     }
 
     /// Regression (2026-10-07): `mv ` listed files and folders typed
