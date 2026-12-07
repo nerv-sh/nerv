@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nerv_quickjs::Sandbox;
+
+use crate::complete::{ArmTtl, GeneratorCacheKey, GeneratorCacheMap};
 use serde_json::Value;
 
 /// 200ms ceiling on Tier C closure runtime. Matches the Tier B script
@@ -50,62 +52,72 @@ pub fn execute_custom_source(
     execute_with_budget(source, tokens, cwd, DEFAULT_BUDGET)
 }
 
-/// [`execute_custom_source`] behind [`CUSTOM_CACHE`]: the generator
-/// dispatcher calls this so repeat requests for the same line skip the
-/// sandbox spin-up.
+/// [`execute_custom_source`] behind [`TIER_C_CACHE`] through
+/// [`crate::complete::cached_arm`] — what the generator dispatcher calls.
+/// The keystroke never waits on the closure: a cold key waits at most the
+/// arm's sync window, an expired one serves its stale answer, and a key
+/// one typed character past a cached one serves that neighbour's answer
+/// ([`shorter_token_result`]) while the exact key fills in the background.
 pub fn execute_custom_source_cached(
     source: &str,
     tokens: &[String],
     cwd: Option<&Path>,
 ) -> Option<Vec<String>> {
-    memoize_custom(source, tokens, cwd, || {
-        execute_custom_source(source, tokens, cwd)
-    })
-}
-
-type CustomCacheKey = (u64, Vec<String>, Option<PathBuf>);
-type CustomCacheMap =
-    std::collections::HashMap<CustomCacheKey, (std::time::Instant, Option<Vec<String>>)>;
-
-/// Process-wide memo of closure results, keyed by (source hash, tokens,
-/// cwd). Every call otherwise builds a fresh sandbox and re-evaluates the
-/// closure. Misses (`None`) are memoized too, so a closure that burns its
-/// whole [`DEFAULT_BUDGET`] blocks once per TTL, not once per keystroke.
-/// Same TTL / size policy as [`SHELL_CACHE`].
-static CUSTOM_CACHE: std::sync::LazyLock<std::sync::Mutex<CustomCacheMap>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-fn memoize_custom(
-    source: &str,
-    tokens: &[String],
-    cwd: Option<&Path>,
-    exec: impl FnOnce() -> Option<Vec<String>>,
-) -> Option<Vec<String>> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
-    let key: CustomCacheKey = (hasher.finish(), tokens.to_vec(), cwd.map(Path::to_path_buf));
-    if let Ok(cache) = CUSTOM_CACHE.lock() {
-        if let Some((stamp, out)) = cache.get(&key) {
-            if stamp.elapsed() < SHELL_CACHE_TTL {
-                return out.clone();
+    let mut argv = Vec::with_capacity(tokens.len() + 2);
+    argv.push("<nerv:tier-c>".to_string());
+    argv.push(format!("{:016x}", hasher.finish()));
+    argv.extend(tokens.iter().cloned());
+    let key: GeneratorCacheKey = (argv, cwd.map(Path::to_path_buf));
+    let probe = key.clone();
+    let (src, toks, dir) = (
+        source.to_string(),
+        tokens.to_vec(),
+        cwd.map(Path::to_path_buf),
+    );
+    crate::complete::cached_arm(
+        &TIER_C_CACHE,
+        ArmTtl::FixedHits,
+        key,
+        move |map| shorter_token_result(map, &probe),
+        move || execute_custom_source(&src, &toks, dir.as_deref()),
+    )
+}
+
+/// Process-wide memo of closure results, keyed by (source hash, tokens,
+/// cwd) under a synthetic tag. Its own map so per-keystroke Tier C keys
+/// never evict Tier B entries. Misses (`None`) are memoized too.
+static TIER_C_CACHE: std::sync::LazyLock<std::sync::Mutex<GeneratorCacheMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The fresh answer of the same closure, earlier tokens and cwd while the
+/// last token was shorter — the user typed past it. Never reaches back
+/// across a `/` in the last token (another path segment lists other
+/// entries). The dispatcher prefix-filters candidates against the typed
+/// tail, so the shorter token's (wider) answer narrows to what still fits.
+fn shorter_token_result(map: &GeneratorCacheMap, key: &GeneratorCacheKey) -> Option<Vec<String>> {
+    let (argv, cwd) = key;
+    // Tag and hash, then at least one token.
+    if argv.len() < 3 {
+        return None;
+    }
+    let last = argv.last()?;
+    let floor = last.rfind('/').map_or(0, |i| i + 1);
+    let mut probe = (argv.clone(), cwd.clone());
+    for (i, _) in last.char_indices().rev() {
+        if i < floor {
+            break;
+        }
+        *probe.0.last_mut()? = last[..i].to_string();
+        if let Some(entry) = map.get(&probe).filter(|e| e.fresh()) {
+            if entry.outcome.is_some() {
+                return entry.outcome.clone();
             }
         }
     }
-    let out = exec();
-    if let Ok(mut cache) = CUSTOM_CACHE.lock() {
-        if cache.len() >= SHELL_CACHE_MAX {
-            if let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, (t, _))| *t)
-                .map(|(k, _)| k.clone())
-            {
-                cache.remove(&oldest);
-            }
-        }
-        cache.insert(key, (std::time::Instant::now(), out.clone()));
-    }
-    out
+    None
 }
 
 /// Lower-level entry point that lets the caller dial the budget. Tests
@@ -341,47 +353,6 @@ mod tests {
         assert_eq!(got, None);
     }
 
-    /// S-batch slice 03: the same closure + tokens + cwd runs the sandbox
-    /// once inside the TTL; the repeat is served from the memo.
-    #[test]
-    fn custom_memo_runs_closure_once_per_key() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let runs = AtomicUsize::new(0);
-        let src = "/* memo-once */ ['a']";
-        let tokens = vec!["tool".to_string(), "a".to_string()];
-        let exec = || {
-            runs.fetch_add(1, Ordering::SeqCst);
-            Some(vec!["a".to_string()])
-        };
-        assert_eq!(
-            memoize_custom(src, &tokens, None, exec),
-            Some(vec!["a".into()])
-        );
-        assert_eq!(
-            memoize_custom(src, &tokens, None, exec),
-            Some(vec!["a".into()])
-        );
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-    }
-
-    /// S-batch slice 03 (review focus S3): `cwd` is part of the key, so
-    /// one directory's result never answers another's.
-    #[test]
-    fn custom_memo_keys_on_cwd() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let runs = AtomicUsize::new(0);
-        let src = "/* memo-cwd */ ['a']";
-        let tokens = vec!["tool".to_string()];
-        let exec = || {
-            runs.fetch_add(1, Ordering::SeqCst);
-            None
-        };
-        memoize_custom(src, &tokens, Some(Path::new("/tmp/nerv-a")), exec);
-        memoize_custom(src, &tokens, Some(Path::new("/tmp/nerv-b")), exec);
-        memoize_custom(src, &tokens, Some(Path::new("/tmp/nerv-a")), exec);
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
-    }
-
     /// The production entry (`execute_custom_source_cached`, what the
     /// generator dispatcher calls) serves repeat lines deterministically
     /// — same result twice — without the caller touching the memo.
@@ -393,7 +364,8 @@ mod tests {
             r#"{tag}(async () => {{ const o = await executeShellCommand("printf 'main\ndev'"); return o.split("\n"); }})()"#
         );
         let tokens: Vec<String> = vec![];
-        let first = execute_custom_source_cached(&src, &tokens, None);
+        // The first keystroke may defer to the background (slice 02).
+        let first = settle(&src, &tokens, None);
         let second = execute_custom_source_cached(&src, &tokens, None);
         assert_eq!(first, Some(vec!["main".into(), "dev".into()]));
         assert_eq!(second, first);
@@ -440,5 +412,104 @@ mod tests {
         let src = "[typeof process.env, typeof environmentVariables, typeof console.log]";
         let got = execute_custom_source(src, &[], None).unwrap();
         assert_eq!(got, vec!["object", "object", "function"]);
+    }
+
+    /// Slice 02 (perf A, item 1): a cold Tier C closure whose shell call
+    /// is slow must not hold the keystroke. Structural: the shell touches
+    /// a marker only after its sleep, so the call must return while the
+    /// marker is absent; the result lands for a later call.
+    #[test]
+    fn keystroke_never_blocks_tier_c() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("done");
+        let src = format!(
+            r#"(async () => {{ const o = await executeShellCommand("sleep 0.6; touch '{}'; echo hi"); return o.split("\n").filter(Boolean); }})()"#,
+            marker.display()
+        );
+        let tokens = vec!["tool".to_string(), String::new()];
+        let first = execute_custom_source_cached(&src, &tokens, None);
+        assert!(
+            !marker.exists(),
+            "the call returned only after the closure finished — it blocked"
+        );
+        assert_eq!(
+            first, None,
+            "a cold slow closure serves nothing this keystroke"
+        );
+        let stop = Instant::now() + Duration::from_secs(10);
+        let mut got = None;
+        while got.is_none() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(20));
+            got = execute_custom_source_cached(&src, &tokens, None);
+        }
+        assert_eq!(
+            got,
+            Some(vec!["hi".to_string()]),
+            "the result lands for a later keystroke"
+        );
+    }
+
+    /// Poll [`execute_custom_source_cached`] until it answers, up to 10s.
+    fn settle(src: &str, tokens: &[String], cwd: Option<&Path>) -> Option<Vec<String>> {
+        let stop = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let got = execute_custom_source_cached(src, tokens, cwd);
+            if got.is_some() || std::time::Instant::now() >= stop {
+                return got;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Slice 02 (perf A, item 5): one more typed character is a new cache
+    /// key, but the closure's answer for the shorter token is served at
+    /// once while the exact key fills in the background. The fallback
+    /// never crosses a path segment, a cwd or an earlier token.
+    #[test]
+    fn tier_c_partial_token_serves_shorter_result() {
+        let tag = format!("/* partial-{} */", std::process::id());
+        let src = format!(
+            r#"{tag}(async () => {{ const t = globalThis.__nerv_tokens; const last = t[t.length - 1]; await executeShellCommand("sleep 0.3; echo '" + last + "'"); return [last + "x"]; }})()"#
+        );
+        let line = |last: &str| vec!["tool".to_string(), last.to_string()];
+        assert_eq!(settle(&src, &line("bu"), None), Some(vec!["bux".into()]));
+        // One more character: the "bu" answer, served without waiting.
+        assert_eq!(
+            execute_custom_source_cached(&src, &line("buc"), None),
+            Some(vec!["bux".into()])
+        );
+        assert!(settle(&src, &line("buck"), None).is_some());
+        // A new path segment, another cwd, another earlier token: no
+        // neighbour, so a cold slow key serves nothing this keystroke.
+        assert_eq!(
+            execute_custom_source_cached(&src, &line("bu/k"), None),
+            None
+        );
+        assert_eq!(
+            execute_custom_source_cached(&src, &line("buz"), Some(Path::new("/tmp"))),
+            None
+        );
+        let other = vec!["other".to_string(), "buz".to_string()];
+        assert_eq!(execute_custom_source_cached(&src, &other, None), None);
+    }
+
+    /// Slice 02: the closure runs once per (closure, tokens, cwd) inside
+    /// the TTL — a repeat is served from the cache, and a different cwd
+    /// is a different key. `Math.random` makes a rerun visible.
+    #[test]
+    fn tier_c_memo_runs_once_per_key_and_cwd() {
+        let tag = format!("/* memo-{} */", std::process::id());
+        let src = format!("{tag}[String(Math.random())]");
+        let tokens = vec!["tool".to_string()];
+        let a = settle(&src, &tokens, Some(Path::new("/tmp/nerv-a")));
+        assert!(a.is_some());
+        assert_eq!(
+            execute_custom_source_cached(&src, &tokens, Some(Path::new("/tmp/nerv-a"))),
+            a
+        );
+        let b = settle(&src, &tokens, Some(Path::new("/tmp/nerv-b")));
+        assert!(b.is_some());
+        assert_ne!(a, b, "another cwd must run the closure again");
     }
 }

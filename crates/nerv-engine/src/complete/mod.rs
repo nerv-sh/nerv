@@ -3184,11 +3184,11 @@ pub(crate) type GeneratorCacheMap = HashMap<GeneratorCacheKey, GenEntry>;
 pub(crate) struct GenEntry {
     at: std::time::Instant,
     ttl: std::time::Duration,
-    outcome: Option<Vec<String>>,
+    pub(crate) outcome: Option<Vec<String>>,
 }
 
 impl GenEntry {
-    fn fresh(&self) -> bool {
+    pub(crate) fn fresh(&self) -> bool {
         self.at.elapsed() < self.ttl
     }
 
