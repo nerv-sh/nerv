@@ -45,49 +45,60 @@ pub fn wire_field(s: &str) -> String {
     display_text(s)
 }
 
-/// Whether `c` must never reach the widget or a terminal as itself: a
-/// control character — C0 (ESC, BEL, NUL, the unit separator the socket
-/// frames with), DEL, or C1 (the one-byte CSI `U+009B`) — a bidi
-/// control that reorders what the user sees (`evil\u{202e}txt.exe`), or
-/// an invisible format, separator or filler char that makes two names
-/// look alike (`main` and `main\u{200b}`): Unicode Cf, Zl, Zp, the
-/// Hangul fillers and the variation selectors.
+/// Whether `c` must never reach the widget, a terminal or the shell's
+/// stdin as itself: a control character — C0 (ESC, BEL, NUL, the unit
+/// separator the socket frames with), DEL, or C1 (the one-byte CSI
+/// `U+009B`) — a line or paragraph separator, or a bidi control that
+/// reorders what the user sees (`evil\u{202e}txt.exe`). Text holding one
+/// is never inserted ([`is_safe_insertion`]).
 pub fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{ad}'
-                | '\u{600}'..='\u{605}'
-                | '\u{61c}'
-                | '\u{6dd}'
-                | '\u{70f}'
-                | '\u{115f}'
-                | '\u{1160}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206f}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}'
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         )
+}
+
+/// Whether `c` is invisible and only makes two names look alike (`main`
+/// and `main\u{200b}`): the zero-width space and joiners of other
+/// scripts' format chars, fillers, tags and the variation selectors that
+/// shape nothing a terminal draws. Shown as `?` ([`display_text`]) but
+/// still inserted — the name with it is the real name. ZWNJ, ZWJ and
+/// VS15/VS16 are not here: emoji and Persian or Indic names need them.
+pub fn is_disguising_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0d}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
 }
 
 /// Text from outside — file names, spec fields, generator output,
 /// history — made safe to show: tab, newline and CR become a space (the
-/// row format), every other [`is_unsafe_char`] becomes `?`, as `ls`
+/// row format), every other [`is_unsafe_char`] or [`is_disguising_char`]
+/// becomes `?`, as `ls`
 /// shows an unprintable name. Removing them instead would make two names
 /// look alike.
 pub fn display_text(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '\t' | '\n' | '\r' => ' ',
-            c if is_unsafe_char(c) => '?',
+            c if is_unsafe_char(c) || is_disguising_char(c) => '?',
             c => c,
         })
         .collect()
@@ -709,6 +720,30 @@ mod tests {
             true,
         );
         assert_eq!(out.lines, ["\x1fghost\t", "safe\tsafe\t\t\t"]);
+    }
+
+    /// Names that need a joiner or a variation selector are real names:
+    /// shown as they are and still inserted. A disguising char is shown
+    /// as `?` but the name with it is still inserted.
+    #[test]
+    fn sanitize_keeps_names_that_need_joiners() {
+        for name in [
+            "\u{2764}\u{fe0f}x.md",
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+            "\u{1f468}\u{200d}\u{1f4bb}",
+        ] {
+            assert_eq!(wire_field(name), name);
+            assert!(is_safe_insertion(name), "{name:?}");
+        }
+        assert!(is_safe_insertion("main\u{200b}"));
+        assert!(!is_safe_insertion("evil\u{202e}txt.exe"));
+        let kept = sanitize_suggestions(vec![Suggestion {
+            insertion: "main\u{200b}".into(),
+            display: "main\u{200b}".into(),
+            ..Suggestion::default()
+        }]);
+        assert_eq!(kept.len(), 1, "the real name is still offered");
+        assert_eq!(kept[0].display, "main?");
     }
 
     /// Ordinary text passes untouched: Hangul, emoji icons, punctuation.
