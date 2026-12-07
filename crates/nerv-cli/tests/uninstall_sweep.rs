@@ -119,7 +119,7 @@ fn sweep_keep_config_keeps_config_and_settings_only() {
 }
 
 #[test]
-fn sweep_keep_config_removes_a_symlinked_data_dir_as_the_link() {
+fn sweep_keep_config_keeps_a_symlinked_data_dir_untouched() {
     let f = Fixture::new();
     let data = f.home("Library/Application Support/nerv");
     std::fs::remove_dir_all(&data).expect("drop fixture data dir");
@@ -137,7 +137,10 @@ fn sweep_keep_config_removes_a_symlinked_data_dir_as_the_link() {
         elsewhere.path().join("keep-me.txt").exists(),
         "--keep-config followed the data dir symlink and emptied its target"
     );
-    assert!(gone(&data), "the symlink itself is a trace (spec §9)");
+    assert!(
+        std::fs::symlink_metadata(&data).is_ok_and(|m| m.file_type().is_symlink()),
+        "--keep-config removed the data dir link, so settings.json is no longer where nerv reads it"
+    );
 }
 
 #[test]
@@ -167,6 +170,11 @@ struct Brew {
 
 impl Brew {
     fn new() -> Self {
+        Self::with_bootout_exit(0)
+    }
+
+    /// `launchctl` stub that exits `code` — non-zero plays a failed bootout.
+    fn with_bootout_exit(code: i32) -> Self {
         let b = Brew {
             prefix: tempfile::tempdir().expect("prefix"),
             stub_dir: tempfile::tempdir().expect("stub dir"),
@@ -176,7 +184,10 @@ impl Brew {
         let calls = b.calls_path();
         std::fs::write(
             &stub,
-            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nexit {code}\n",
+                calls.display()
+            ),
         )
         .expect("write stub");
         use std::os::unix::fs::PermissionsExt;
@@ -247,5 +258,23 @@ fn brew_service_absent_leaves_launchctl_alone() {
     assert!(
         gone(&b.prefix.path().join("var/log/nerv")),
         "brew var/log/nerv left"
+    );
+}
+
+#[test]
+fn brew_service_failed_bootout_keeps_the_plist_and_warns() {
+    let f = Fixture::new();
+    let b = Brew::with_bootout_exit(5);
+    touch(&f.home(SERVICE_PLIST));
+    let out = b.uninstall(&f);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("brew services stop nerv"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        f.home(SERVICE_PLIST).exists(),
+        "plist removed while the service may still be loaded"
     );
 }

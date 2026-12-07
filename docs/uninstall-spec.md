@@ -147,7 +147,7 @@ A backup of your .zshrc was saved to ~/.zshrc.nerv-backup-<timestamp>.
 Restart your shell to complete cleanup.
 ```
 
-**brew services**: formula 의 `service` 블록은 nervd 를 KeepAlive 로 띄우고 출력을 `<brew prefix>/var/log/nerv/nervd.log` 에 쓴다. `nerv uninstall` 은 `~/Library/LaunchAgents/homebrew.mxcl.nerv.plist` 가 있으면 `launchctl bootout gui/<uid> <plist>` 로 서비스를 내리고 plist 를 지운다 — `brew` 를 부르지 않는다. bootout 이 실패하면 경고 행에 `brew services stop nerv` 를 안내하고 exit 1. brew prefix 는 `HOMEBREW_PREFIX` (절대 경로일 때), 없으면 실행 파일 경로의 `Cellar` 위 디렉터리다. 둘 다 없으면 brew 설치가 아니라 건너뛴다.
+**brew services**: formula 의 `service` 블록은 nervd 를 KeepAlive 로 띄우고 출력을 `<brew prefix>/var/log/nerv/nervd.log` 에 쓴다. `nerv uninstall` 은 `~/Library/LaunchAgents/homebrew.mxcl.nerv.plist` 가 있으면 `launchctl bootout gui/<uid> <plist>` 로 서비스를 내리고 plist 를 지운다 — `brew` 를 부르지 않는다. bootout 이 실패하면 plist 를 남기고 (서비스가 아직 떠 있을 수 있어 `brew services stop nerv` 가 그 plist 로 내린다) 경고 행에 그 명령을 안내하고 exit 1. brew prefix 는 `HOMEBREW_PREFIX` (절대 경로일 때), 없으면 실행 파일 경로의 `Cellar` 위 디렉터리다. 둘 다 없으면 brew 설치가 아니라 건너뛴다.
 
 `brew uninstall` 후 `nerv` 바이너리는 brew 가 제거하므로, post_uninstall 은 brew 가 바이너리 삭제하기 *전에* 실행되어야 한다 (Homebrew 의 기본 순서).
 
@@ -274,7 +274,7 @@ THEN: 정상 동작 (zsh 가 현재 기본 셸인지와 무관하게 마커 제�
 ## 9. 보안 고려
 
 - `rm -rf` 는 항상 검증된 절대 경로로만. `$HOME` 이 빈 문자열이면 즉시 abort.
-- 심볼릭 링크 따라가지 않음 (`--keep-config` 시에도 `~/.config/nerv/` 가 심링크면 따라가지 않고 심링크만 삭제).
+- 심볼릭 링크 따라가지 않음. 디렉터리가 심링크면 `--keep-config` 가 아닐 때 링크만 삭제하고, `--keep-config` 면 보존 대상 (`~/.config/nerv/`, `~/Library/Application Support/nerv/`) 의 링크를 그대로 남긴다 — 링크 대상은 어느 쪽이든 건드리지 않는다.
 - `~/.zshrc.nerv-backup-*` 백업 파일 권한 = 원본과 동일 (`stat` 후 `chmod`).
 
 ---

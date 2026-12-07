@@ -1718,7 +1718,7 @@ fn stop_brew_service(log: &mut UninstallLog) {
     }
     let label = "brew service";
     let domain = format!("gui/{}", unsafe { libc::getuid() });
-    match std::process::Command::new("launchctl")
+    let failure = match std::process::Command::new("launchctl")
         .arg("bootout")
         .arg(&domain)
         .arg(&plist)
@@ -1727,16 +1727,20 @@ fn stop_brew_service(log: &mut UninstallLog) {
         .stderr(std::process::Stdio::null())
         .status()
     {
-        Ok(s) if s.success() => log.ok(label, format!("{} unloaded", paths::BREW_SERVICE_LABEL)),
-        Ok(s) => log.warn(
+        Ok(s) if s.success() => None,
+        Ok(s) => Some(format!("launchctl bootout {domain} exited {s}")),
+        Err(e) => Some(format!("launchctl: {e}")),
+    };
+    // A failed bootout may leave the service loaded; the plist stays so
+    // `brew services stop nerv` can still find and unload it.
+    if let Some(why) = failure {
+        log.warn(
             label,
-            &format!("launchctl bootout {domain} exited {s}; run: brew services stop nerv"),
-        ),
-        Err(e) => log.warn(
-            label,
-            &format!("launchctl: {e}; run: brew services stop nerv"),
-        ),
+            &format!("{why}; plist kept, run: brew services stop nerv"),
+        );
+        return;
     }
+    log.ok(label, format!("{} unloaded", paths::BREW_SERVICE_LABEL));
     match std::fs::remove_file(&plist) {
         Ok(()) => log.ok(label, format!("removed {}", plist.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1771,15 +1775,13 @@ fn remove_uninstall_target(
         return;
     }
     // read_dir follows a symlinked dir, and the loop below would empty the
-    // link's target. Remove the link alone, as remove_dir_all does above.
+    // link's target. Keep the link as `KeepConfig::Whole` keeps config: the
+    // kept files stay where nerv reads them, and the target is not touched.
     if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        match std::fs::remove_file(dir) {
-            Ok(()) => log.ok(
-                label,
-                format!("removed symlink {} (target untouched)", dir.display()),
-            ),
-            Err(e) => log.warn(label, &format!("{}: {e}", dir.display())),
-        }
+        log.ok(
+            label,
+            format!("symlink {} preserved (--keep-config)", dir.display()),
+        );
         return;
     }
     let entries = match std::fs::read_dir(dir) {
