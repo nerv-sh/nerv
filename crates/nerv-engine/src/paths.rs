@@ -131,6 +131,24 @@ pub fn read_for_rewrite(path: &std::path::Path) -> std::io::Result<Option<String
     }
 }
 
+/// Rows of a nerv-written state file (frecency, misses) whose store will
+/// later rewrite the whole file. `Ok(None)` = no file yet. A line that
+/// is not UTF-8 is dropped on its own; any read error is `Err`, so the
+/// store can stay unsaved instead of flushing over rows it never saw.
+pub fn read_store_lines(path: &std::path::Path) -> std::io::Result<Option<Vec<String>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(
+            bytes
+                .split(|b| *b == b'\n')
+                .filter_map(|line| std::str::from_utf8(line).ok())
+                .map(|line| line.trim_end_matches('\r').to_string())
+                .collect(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
     let resolved = resolve_write_target(path)?;

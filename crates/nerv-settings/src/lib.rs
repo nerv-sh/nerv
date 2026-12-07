@@ -247,6 +247,27 @@ pub trait JsonStore: Sized {
 
                 error!(%err, ?file_content, "Failed to load json file into global backend");
 
+                // Move the unreadable file aside before healing, so the
+                // reset to `{}` is never the only copy of what the user
+                // wrote. If it cannot be moved, leave it in place.
+                if let Ok(path) = Self::path() {
+                    if path.exists() {
+                        let secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "settings.json".into());
+                        let aside = path.with_file_name(format!("{name}.bad-{secs}"));
+                        if let Err(rename_err) = fs::rename(&path, &aside) {
+                            error!(%rename_err, "Failed to move the unreadable settings file aside");
+                            return Err(err);
+                        }
+                    }
+                }
+
                 // Write default data to file
                 let json = Self::new_from_backend(Backend::Memory(Map::new()));
                 if let Err(err) = json.save_to_file() {
@@ -421,6 +442,36 @@ mod tests {
             }
             *OldSettings::data_lock().write() = self.prev_global.take();
         }
+    }
+
+    /// The heal must not be the only copy of what the user wrote: the
+    /// unparseable file is moved aside before `{}` replaces it.
+    #[test]
+    fn settings_heal_keeps_backup() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let _home = HomeGuard::set(home.path());
+        let path = OldSettings::path().expect("settings path");
+        let dir = path.parent().expect("settings dir").to_path_buf();
+        std::fs::create_dir_all(&dir).expect("settings dir");
+        std::fs::write(&path, "{ \"pty.enabled\": true,").expect("corrupt settings");
+
+        assert!(OldSettings::load_into_global().is_err());
+
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.bad-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "one backup of the corrupt file");
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).expect("backup"),
+            "{ \"pty.enabled\": true,"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("healed file"), "{}");
     }
 
     /// A corrupt settings file fails `load` but `load_into_global`

@@ -84,11 +84,23 @@ impl FrecencyStore {
     /// A file from before the cap is cut down to its best rows.
     pub fn load(path: &std::path::Path) -> Self {
         let mut flat: HashMap<(String, String), Entry> = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                if let Some(entry) = parse_row(line) {
-                    flat.insert(entry.0, entry.1);
+        // A file that exists but cannot be read is not an empty store:
+        // keep this session unsaved rather than flush over its rows.
+        let mut saved = true;
+        match crate::paths::read_store_lines(path) {
+            Ok(lines) => {
+                for line in lines.iter().flatten() {
+                    if let Some(entry) = parse_row(line) {
+                        flat.insert(entry.0, entry.1);
+                    }
                 }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[nerv] cannot read {} ({e}) — ranking from this session will not be saved",
+                    path.display()
+                );
+                saved = false;
             }
         }
         let dirty = flat.len() > MAX_ENTRIES;
@@ -107,7 +119,7 @@ impl FrecencyStore {
             st.table.entry(spec).or_default().insert(insertion, entry);
         }
         Self {
-            path: Some(path.to_path_buf()),
+            path: saved.then(|| path.to_path_buf()),
             state: Mutex::new(st),
         }
     }
@@ -587,5 +599,47 @@ mod tests {
         assert!(parse_row("only_two\tfields").is_none());
         assert!(parse_row("a\tb\tnan\t1").is_none());
         assert!(parse_row("a\tb\t3\tnotanumber").is_none());
+    }
+}
+
+#[cfg(test)]
+mod read_safety_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// One corrupt (non-UTF-8) line must cost that line only — reading
+    /// the whole file as one `String` used to drop every row.
+    #[test]
+    fn store_read_safety_frecency_keeps_rows_around_a_bad_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frecency.tsv");
+        let now = now_unix();
+        let mut bytes = format!("git\tstatus\t3\t{now}\n").into_bytes();
+        bytes.extend_from_slice(b"\xff\xfe\tbad\t2\t1\n");
+        bytes.extend_from_slice(format!("git\tcommit\t3\t{now}\n").as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+
+        let s = FrecencyStore::load(&path);
+
+        let scores = s.scores("git", ["status", "commit"]);
+        assert!(scores.iter().all(|v| *v > 0.0), "rows lost: {scores:?}");
+    }
+
+    /// A file that exists but cannot be read is not an empty store: the
+    /// next flush must not replace it with this session's rows.
+    #[test]
+    fn store_read_safety_frecency_unreadable_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frecency.tsv");
+        let original = format!("git\tstatus\t9\t{}\n", now_unix());
+        std::fs::write(&path, &original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let s = FrecencyStore::load(&path);
+        s.record("git", "push");
+        s.flush_now();
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 }

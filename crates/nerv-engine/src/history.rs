@@ -376,9 +376,17 @@ impl HistoryStore {
         let mut agg = Aggregates::default();
         // Streamed: holding the whole file as one string would add its
         // size (several MB at the cap) to the daemon's peak for nothing.
+        // Split on bytes, not `lines()`: a non-UTF-8 line is skipped on
+        // its own instead of ending the read for every row after it.
         if let Ok(f) = std::fs::File::open(path) {
-            for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-                if let Some(e) = parse_row(&line) {
+            for raw in std::io::BufReader::new(f)
+                .split(b'\n')
+                .map_while(Result::ok)
+            {
+                let Ok(line) = std::str::from_utf8(&raw) else {
+                    continue;
+                };
+                if let Some(e) = parse_row(line.trim_end_matches('\r')) {
                     agg.add(&e);
                 }
             }
@@ -666,8 +674,14 @@ impl HistoryStore {
     /// so every caller is safe — never call it holding the lock.
     fn compact(&self, path: &Path) -> std::io::Result<()> {
         let _lock = FileLock::acquire(path)?;
-        let text = std::fs::read_to_string(path)?;
-        let rows: Vec<&str> = text.lines().filter(|l| parse_row(l).is_some()).collect();
+        // A non-UTF-8 line is dropped alone (it cannot parse anyway);
+        // `read_to_string` would fail every compaction from then on.
+        let lines = crate::paths::read_store_lines(path)?.unwrap_or_default();
+        let rows: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| parse_row(l).is_some())
+            .collect();
         let kept = &rows[rows.len().saturating_sub(ROW_KEEP)..];
         let mut out = kept.join("\n");
         out.push('\n');
@@ -1718,5 +1732,26 @@ mod tests {
             "loading 100k rows grew RSS by {} MiB",
             grew >> 20
         );
+    }
+}
+
+#[cfg(test)]
+mod read_safety_tests {
+    use super::*;
+
+    /// `map_while(Result::ok)` stopped at the first non-UTF-8 line, so
+    /// every row after it vanished from the aggregates.
+    #[test]
+    fn store_read_safety_history_keeps_rows_after_a_bad_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.tsv");
+        let mut bytes = b"1\t0\t/tmp\t\tls\t\n".to_vec();
+        bytes.extend_from_slice(b"2\t0\t/tmp\t\tcat \xff\t\n");
+        bytes.extend_from_slice(b"3\t0\t/tmp\t\tgit status\t\n");
+        std::fs::write(&path, bytes).unwrap();
+
+        let h = HistoryStore::load(&path);
+
+        assert_eq!(h.len(), 2);
     }
 }
