@@ -1,6 +1,4 @@
 mod ansi;
-#[cfg(target_os = "linux")]
-mod cleanup;
 pub mod cli;
 mod correction;
 mod engine_client;
@@ -15,6 +13,7 @@ mod message;
 mod paths_parity;
 mod popup;
 pub mod pty;
+mod pty_paths;
 pub mod term;
 pub mod update;
 
@@ -599,6 +598,12 @@ fn figterm_main(command: Option<&[String]>) -> Result<()> {
         std::env::set_var(NERV_PTY_SESSION_ID, &session_id);
     }
 
+    // spawn_figterm_ipc binds this path; drop removes it when the session
+    // ends so `nervrun/t/` does not collect one socket per shell.
+    let _session_socket = directories::figterm_socket_path(&session_id)
+        .ok()
+        .map(pty_paths::SessionSocket::new);
+
     let parent_id = nerv_os::Env::new().nerv_parent().ok();
 
     let mut terminal = SystemTerminal::new_from_stdio()?;
@@ -622,9 +627,7 @@ fn figterm_main(command: Option<&[String]>) -> Result<()> {
     let _log_guard = match initialize_logging(LogArgs {
         log_level: None,
         log_to_stdout: false,
-        log_file_path: Some(
-            directories::logs_dir()?.join(format!("{PTY_BINARY_NAME}{pty_name}.log")),
-        ),
+        log_file_path: nerv_engine::paths::log_dir().map(|d| pty_paths::log_file(&d, &pty_name)),
         delete_old_log_file: true,
     }) {
         Ok(logger_guard) => Some(logger_guard),
@@ -1183,10 +1186,6 @@ fn figterm_main(command: Option<&[String]>) -> Result<()> {
     // We must explicitly shutdown the runtime to exit.
     // This can cause resource leaks if we aren't careful about tasks we spawn.
     runtime.shutdown_background();
-
-    // attempt cleanup
-    #[cfg(target_os = "linux")]
-    cleanup::cleanup()?;
 
     runtime_result
 }
