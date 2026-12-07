@@ -70,6 +70,13 @@ pub fn execute_custom_source_cached(
     argv.push("<nerv:tier-c>".to_string());
     argv.push(format!("{:016x}", hasher.finish()));
     argv.extend(tokens.iter().cloned());
+    // One populator per closure line: the slot drops the token being
+    // typed, so fast typing runs the closure once at a time instead of a
+    // thread, a sandbox and a shell call per character.
+    let slot: GeneratorCacheKey = (
+        argv[..argv.len().saturating_sub(1).max(2)].to_vec(),
+        cwd.map(Path::to_path_buf),
+    );
     let key: GeneratorCacheKey = (argv, cwd.map(Path::to_path_buf));
     let probe = key.clone();
     let (src, toks, dir) = (
@@ -79,8 +86,9 @@ pub fn execute_custom_source_cached(
     );
     crate::complete::cached_arm(
         &TIER_C_CACHE,
-        ArmTtl::FixedHits,
+        ArmTtl::Fixed,
         key,
+        slot,
         move |map| shorter_token_result(map, &probe),
         move || execute_custom_source(&src, &toks, dir.as_deref()),
     )
@@ -483,6 +491,30 @@ mod tests {
         );
         let other = vec!["other".to_string(), "buz".to_string()];
         assert_eq!(execute_custom_source_cached(&src, &other, None), None);
+    }
+
+    /// Fast typing runs the closure one at a time per line, not once per
+    /// typed character: three keystrokes while the first is still
+    /// computing start one run. Each run appends a line to a log file.
+    #[test]
+    fn tier_c_one_populator_per_closure_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("runs");
+        let src = format!(
+            r#"(async () => {{ const t = globalThis.__nerv_tokens; await executeShellCommand("echo run >> '{}'; sleep 0.4; echo " + t[t.length - 1]); return ["x"]; }})()"#,
+            log.display()
+        );
+        for last in ["a", "ab", "abc"] {
+            let line = vec!["tool".to_string(), last.to_string()];
+            let _ = execute_custom_source_cached(&src, &line, None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let runs = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            runs.lines().count(),
+            1,
+            "one closure run per line at a time"
+        );
     }
 
     /// Slice 02: the closure runs once per (closure, tokens, cwd) inside
