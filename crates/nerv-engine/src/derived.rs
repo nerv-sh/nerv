@@ -337,9 +337,11 @@ fn capture(mut cmd: std::process::Command) -> Option<(String, Vec<u8>)> {
         }
         let _ = tx.send((o, e));
     });
+    let deadline = std::time::Instant::now() + HELP_TIMEOUT;
     let (out, err) = match rx.recv_timeout(HELP_TIMEOUT) {
         Ok(pair) => {
-            let _ = child.wait();
+            // Pipes closed, but the tool may run on: never past the deadline.
+            crate::complete::reap_by(&mut child, deadline);
             pair
         }
         Err(_) => {

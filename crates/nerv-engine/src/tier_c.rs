@@ -500,15 +500,23 @@ mod tests {
     fn tier_c_one_populator_per_closure_line() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("runs");
+        let done = dir.path().join("done");
+        // Each run logs at its start, so every run the three keystrokes
+        // started has logged by the time the first one touches `done`.
         let src = format!(
-            r#"(async () => {{ const t = globalThis.__nerv_tokens; await executeShellCommand("echo run >> '{}'; sleep 0.4; echo " + t[t.length - 1]); return ["x"]; }})()"#,
-            log.display()
+            r#"(async () => {{ const t = globalThis.__nerv_tokens; await executeShellCommand("echo run >> '{}'; sleep 0.4; touch '{}'; echo " + t[t.length - 1]); return ["x"]; }})()"#,
+            log.display(),
+            done.display()
         );
         for last in ["a", "ab", "abc"] {
             let line = vec!["tool".to_string(), last.to_string()];
             let _ = execute_custom_source_cached(&src, &line, None);
         }
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let stop = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done.exists() && std::time::Instant::now() < stop {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(done.exists(), "the closure never finished");
         let runs = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(
             runs.lines().count(),

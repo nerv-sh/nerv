@@ -3242,8 +3242,10 @@ const GENERATOR_SYNC_WAIT: std::time::Duration = std::time::Duration::from_milli
 /// generator outranks every row of a later one.
 const GENERATOR_BAND: u32 = 10_000;
 
-/// Keys with a populator thread currently computing, so concurrent
-/// keystrokes don't spawn a second subprocess for the same generator.
+/// In-flight slots of [`cached_arm`] — a slot is usually the cache key,
+/// and for Tier C the closure line without the token being typed — so
+/// concurrent keystrokes don't spawn a second subprocess for the same
+/// generator.
 /// A Drop guard in the populator clears the entry even on panic.
 static GENERATOR_INFLIGHT: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<GeneratorCacheKey>>,
@@ -3547,12 +3549,14 @@ pub(crate) fn spawn_with_timeout(
 }
 
 /// Reap `child` once it exits, or kill its group at `deadline`.
-fn reap_by(child: &mut std::process::Child, deadline: std::time::Instant) {
+pub(crate) fn reap_by(child: &mut std::process::Child, deadline: std::time::Instant) {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return,
             Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                // EOF can land just before the exit is reapable; poll
+                // finely so a fast generator pays at most ~1ms here.
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             _ => {
                 kill_group(child);
@@ -8108,6 +8112,35 @@ region = us-east-1
             Some("ok\n"),
             "the blob lands for a later keystroke"
         );
+    }
+
+    /// Concurrent cold keystrokes on one raw script start one child, not
+    /// one each: the blob caches share `cached_arm`'s in-flight slot.
+    #[test]
+    fn script_raw_cold_calls_spawn_once() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("runs");
+        let done = dir.path().join("done");
+        let script = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "echo run >> '{}'; sleep 0.3; touch '{}'; echo ok",
+                log.display(),
+                done.display()
+            ),
+        ];
+        for _ in 0..3 {
+            let _ = cached_script_raw(&script);
+        }
+        let stop = Instant::now() + Duration::from_secs(10);
+        while !done.exists() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(done.exists(), "the script never finished");
+        let runs = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(runs.lines().count(), 1, "one child per cold script");
     }
 
     /// S-batch slice 02: a script that cannot spawn is a negative cache
