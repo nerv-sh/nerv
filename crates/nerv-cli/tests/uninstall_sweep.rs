@@ -118,6 +118,45 @@ fn sweep_keep_config_keeps_config_and_settings_only() {
     }
 }
 
+#[test]
+fn sweep_keep_config_removes_a_symlinked_data_dir_as_the_link() {
+    let f = Fixture::new();
+    let data = f.home("Library/Application Support/nerv");
+    std::fs::remove_dir_all(&data).expect("drop fixture data dir");
+    let elsewhere = tempfile::tempdir().expect("link target");
+    touch(&elsewhere.path().join("keep-me.txt"));
+    touch(&elsewhere.path().join("settings.json"));
+    std::os::unix::fs::symlink(elsewhere.path(), &data).expect("symlink data dir");
+    let out = f.uninstall(&["--keep-config"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        elsewhere.path().join("keep-me.txt").exists(),
+        "--keep-config followed the data dir symlink and emptied its target"
+    );
+    assert!(gone(&data), "the symlink itself is a trace (spec §9)");
+}
+
+#[test]
+fn sweep_empty_home_deletes_nothing_relative_to_cwd() {
+    let f = Fixture::new();
+    let cwd = tempfile::tempdir().expect("cwd");
+    touch(&cwd.path().join("Library/Caches/nerv/frecency.tsv"));
+    let _ = f
+        .command(&[])
+        .env("HOME", "")
+        .current_dir(cwd.path())
+        .output()
+        .expect("run nerv uninstall");
+    assert!(
+        cwd.path().join("Library/Caches/nerv/frecency.tsv").exists(),
+        "an empty HOME resolved nerv paths against the working directory"
+    );
+}
+
 /// A brew install: a prefix holding `var/log/nerv`, and a `launchctl`
 /// stub first on PATH that records its arguments instead of touching the
 /// real launchd.

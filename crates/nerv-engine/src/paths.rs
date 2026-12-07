@@ -175,8 +175,12 @@ pub fn is_command_stem(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
 }
 
+/// `$HOME` when it is an absolute path. An empty or relative HOME would
+/// resolve every nerv path — and uninstall's deletes — against the cwd.
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
 }
 
 pub fn cache_dir() -> Option<PathBuf> {
@@ -209,8 +213,11 @@ pub fn runtime_dir() -> Option<PathBuf> {
     {
         return Some(dir);
     }
-    if let Some(dir) = std::env::var_os("TMPDIR") {
-        return Some(PathBuf::from(dir));
+    if let Some(dir) = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+    {
+        return Some(dir);
     }
     #[cfg(target_os = "macos")]
     {

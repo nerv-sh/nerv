@@ -1680,11 +1680,14 @@ fn cmd_uninstall(keep_config: bool, quiet: bool) -> anyhow::Result<()> {
     let _ = stopped;
 
     // Step 3: shell-hook removal (atomic, with timestamped backup)
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // An empty or relative HOME would point the rc edits at the cwd.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute());
     let backup_path = match &home {
         Some(h) => strip_shell_hooks(h, &mut log)?,
         None => {
-            log.warn("shell hook", "HOME unset");
+            log.warn("shell hook", "HOME unset or not absolute");
             None
         }
     };
@@ -1763,6 +1766,18 @@ fn remove_uninstall_target(
         match std::fs::remove_dir_all(dir) {
             Ok(()) => log.ok(label, format!("removed {}", dir.display())),
             Err(e) if e.kind() == ErrorKind::NotFound => log.ok(label, "already absent".into()),
+            Err(e) => log.warn(label, &format!("{}: {e}", dir.display())),
+        }
+        return;
+    }
+    // read_dir follows a symlinked dir, and the loop below would empty the
+    // link's target. Remove the link alone, as remove_dir_all does above.
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        match std::fs::remove_file(dir) {
+            Ok(()) => log.ok(
+                label,
+                format!("removed symlink {} (target untouched)", dir.display()),
+            ),
             Err(e) => log.warn(label, &format!("{}: {e}", dir.display())),
         }
         return;
