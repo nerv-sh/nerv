@@ -252,9 +252,11 @@ pub trait JsonStore: Sized {
                 // wrote. If it cannot be moved, leave it in place.
                 if let Ok(path) = Self::path() {
                     if path.exists() {
+                        // Nanoseconds, not seconds: two heals in one second
+                        // must not overwrite the first backup.
                         let secs = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
+                            .map(|d| d.as_nanos())
                             .unwrap_or(0);
                         let name = path
                             .file_name()
