@@ -553,6 +553,46 @@ def check_sock_read_skips_stale_replies(e):
         srv.close()
 
 
+def check_sock_read_split(e):
+    # The widget reads in blocks, not lines. A reply cut in the middle of
+    # a multibyte character arrives as two blocks; the second carries the
+    # whole next reply too. The character must come back whole, and the
+    # next read must be answered from what was carried, with nothing more
+    # on the wire.
+    import socket, threading
+    path = os.path.join(e.home, "split.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(1)
+    conns = []
+    row = "한글행\t한글행\t설명\t\t\n".encode()
+
+    def serve():
+        c, _ = srv.accept()
+        conns.append(c)
+        c.sendall(b"plain\t\t\t\t\n" + row[:2])
+        time.sleep(0.3)
+        c.sendall(row[2:] + b"\x1fend\t7\t0\nnext-row\t\t\t\t\n\x1fend\t8\t4\n")
+
+    threading.Thread(target=serve, daemon=True).start()
+    sh = e.shell()
+    try:
+        run(sh, f"zsocket {path}; __NERV_SOCK_FD=$REPLY; __nerv_sock_read 7 2;"
+                " print -r -- \"a=$REPLY n=${#__NERV_SOCK_LINES} f=${__NERV_SOCK_LINES[2]%%$'\\t'*}=\";"
+                " __nerv_sock_read 8 0.5;"
+                " print -r -- \"b=$? $REPLY n=${#__NERV_SOCK_LINES} f=${__NERV_SOCK_LINES[1]%%$'\\t'*}=\"")
+        got = [l.strip() for l in sh.screen.display if l.startswith(("a=", "b="))]
+        ok = got == ["a=0 n=2 f=한글행=", "b=0 4 n=1 f=next-row="]
+        if not ok:
+            log(f"  got={got}")
+        return ok
+    finally:
+        sh.close()
+        for c in conns:
+            c.close()
+        srv.close()
+
+
 def check_hung_socket_falls_back(e):
     # The widget's socket points at a daemon that accepts and never
     # answers: the keystroke waits out the read bound, then the fork path
@@ -811,6 +851,7 @@ SCENARIOS = [
     ("fork-path", check_fork_path, {"extra_rc": "NERV_SOCKET=0\n"}),
     ("stderr-intact", check_stderr_survives_commands, {}),
     ("sock-read-stale", check_sock_read_skips_stale_replies, {}),
+    ("sock-read-split", check_sock_read_split, {}),
     # No prediction: its 150 ms bound would consume the hung socket first.
     ("hung-socket-fallback", check_hung_socket_falls_back, {"extra_rc": "NERV_PREDICT=0\n"}),
     ("import", check_import,

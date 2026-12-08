@@ -28,6 +28,8 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 nerv-engine = { workspace = true }
+# setsockopt(SO_SNDBUF) on client connections (widen_send_buffer).
+libc = { workspace = true }
 # `interprocess` will return for cross-platform UDS/named pipe abstraction
 # in M1; v1.0 macOS-only PoC uses tokio::net::UnixListener directly.
 

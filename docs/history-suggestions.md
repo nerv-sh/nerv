@@ -273,12 +273,35 @@ The daemon serves both protocols on the same socket. A line whose first field
 is a known verb is a text request. Anything else takes the JSON path, which
 answers garbage with a JSON error.
 
-**Latency.** `scripts/bench-socket.zsh`, debug build, `git ch`, n=200:
+**Reading a reply.** The widget reads the reply in blocks with
+`sysread` (zsh/system), not line by line. zsh's `read` makes one system
+call per byte on a socket, so the old reader cost about 0.4 ms per KB: a
+400-row `aws ` reply (83 KB) took 32 ms, slower than forking `nerv`.
+Blocks are joined as bytes, so a character split between two blocks comes
+back whole. Bytes that arrive after the reply's end line are kept for the
+next read. The reader works on bytes (`no_multibyte`) and only uses
+patterns that scan the buffer once: `${x#*pat}` retries from every
+offset and took seconds on 70 KB. The daemon asks for a 256 KB send
+buffer on each connection (`widen_send_buffer`). The macOS default of
+8 KB sent a large reply in ten writes, each about 0.3 ms apart. The
+widget takes the rows from the reader as an array; it no longer joins and
+re-splits them.
 
-| Path | p50 | p95 |
+**Latency.** `scripts/bench-socket.zsh` with release binaries. `small`
+is `git ch` (5 rows). `big` is a synthetic 400-row, 72.9 KB reply.
+p50 values, n=40:
+
+| Path | small | big |
 |---|---|---|
-| Socket | 0.25 ms | 0.36 ms |
-| Forking `nerv _complete` | 12.05 ms | 23.46 ms |
+| Socket, line reader (before) | 0.28 ms | 29.3 ms |
+| Socket, block reader | 0.17 ms | 3.9 ms |
+| Forking `nerv _complete` | 5.9 ms | 6.9 ms |
+
+The "before" big figure was measured with a debug daemon. Under heavy
+machine load (load average about 280), interleaved runs gave 45–163 ms
+before and 6.5–11 ms after. About 1.0 ms of the big reply is the daemon
+building it, and about 1.2 ms is `sysread` taking in 73 KB. Splitting
+400 rows takes about 1 ms more.
 
 **Failure handling.**
 

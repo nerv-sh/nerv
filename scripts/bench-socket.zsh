@@ -2,7 +2,9 @@
 # bench-socket.zsh — per-keystroke round trip: zsh socket vs forking `nerv`.
 #
 # Usage: zsh scripts/bench-socket.zsh [N] [--assert]
-# Requires: cargo-built debug binaries (target/debug/nerv, nervd).
+# Requires: cargo-built binaries — target/release when built (cargo build
+# --release -p nerv-cli -p nerv-daemon), else target/debug. A debug daemon
+# spends ~10 ms building the 400-row reply, which hides the transport.
 #
 # Starts an isolated daemon (temp HOME, fixture specs plus one synthetic
 # spec, no history) and times two replies N times each way:
@@ -11,15 +13,19 @@
 # The socket side goes through the widget's own __nerv_sock_call
 # (_nerv.zsh is sourced), so it measures the reader the widget runs. The
 # fork side runs `nerv _complete` the way the fork fallback does.
-# `big split` times the widget's first step after the read: joining the
-# rows and splitting them back into lines (__nerv_complete).
-# --assert prints PASS when the big socket p50 is at most 3 ms, else FAIL.
+# `big split` times the widget's first step after the read: taking the
+# reply rows, empty lines dropped (__nerv_complete).
+# --assert prints PASS when the big socket p50 is at most 5 ms, else FAIL.
+# 5 ms sits above the measured floor of a 73 KB reply (docs/history-
+# suggestions.md §6): ~1 ms the daemon builds it, ~1.2 ms sysread takes it
+# in, ~1 ms zsh splits 400 rows. The line reader it replaced took 29 ms.
 emulate -L zsh
 setopt err_return
 zmodload zsh/datetime zsh/net/socket
 
 local repo=${0:A:h:h}
-local nerv=$repo/target/debug/nerv
+local nerv=$repo/target/release/nerv
+[[ -x $nerv ]] || nerv=$repo/target/debug/nerv
 local N=20 assert=0 a
 for a in "$@"; do
   case $a in
@@ -112,6 +118,7 @@ sock_once 'git ch'; sock_once 'big '; sock_once 'big '
 local big_rows=${#__NERV_SOCK_LINES}
 (( big_rows >= 400 )) || { print -u2 "big reply has $big_rows rows, want 400+"; return 1 }
 
+print -r -- "binaries: ${nerv:h:t}"
 time_socket 'git ch'; report 'small socket'
 time_fork 'git ch'; report 'small fork'
 time_socket 'big '; report 'big socket'; local big_p50=$P50
@@ -124,9 +131,7 @@ sock_once 'big '
 samples=()
 for (( i = 1; i <= N; i++ )); do
   t0=$EPOCHREALTIME
-  resp=${(pj:\n:)__NERV_SOCK_LINES}
-  rlines=("${(@f)resp}")
-  rlines=("${(@)rlines:#}")
+  rlines=("${(@)__NERV_SOCK_LINES:#}")
   samples+=($(( (EPOCHREALTIME - t0) * 1000 )))
 done
 report 'big split'
@@ -134,10 +139,10 @@ resp=${(pj:\n:)__NERV_SOCK_LINES}
 print -r -- "big reply: $big_rows rows, ${#resp} chars, $(print -rn -- $resp | wc -c | tr -d ' ') bytes"
 
 if (( assert )); then
-  if (( big_p50 <= 3 )); then
+  if (( big_p50 <= 5 )); then
     print PASS
   else
-    printf 'FAIL big socket p50 %.2f ms > 3 ms\n' $big_p50
+    printf 'FAIL big socket p50 %.2f ms > 5 ms\n' $big_p50
     return 1
   fi
 fi

@@ -1158,13 +1158,20 @@ zle -C __nerv_compsys complete-word __nerv_compsys_widget
 # ---------------------------------------------------------------------------
 typeset -gi __NERV_SOCK_FD=0 __NERV_SEQ=0 __NERV_SOCK_OK=0
 typeset -ga __NERV_SOCK_LINES=()
-zmodload zsh/net/socket 2>/dev/null && __NERV_SOCK_OK=1
+# Bytes read past the end line of the last reply. A reply is read in
+# blocks, so a block can carry the start of whatever the daemon sent
+# next; it waits here for the next read.
+typeset -g __NERV_SOCK_BUF=''
+zmodload zsh/net/socket 2>/dev/null \
+  && zmodload -F zsh/system b:sysread 2>/dev/null \
+  && __NERV_SOCK_OK=1
 
 __nerv_sock_close() {
   # The brace group matters: a bare `exec {fd}<&- 2>/dev/null` has no
   # command, so zsh applies `2>/dev/null` to the shell itself — for good.
   (( __NERV_SOCK_FD )) && { exec {__NERV_SOCK_FD}<&- } 2>/dev/null
   __NERV_SOCK_FD=0
+  __NERV_SOCK_BUF=''
 }
 
 # Send one request line built from "$@" (verb first). Returns 1 when the
@@ -1192,31 +1199,73 @@ __nerv_sock_send() {
 # on is skipped with its rows. $2 bounds each read, in seconds. A JSON
 # line means a daemon from before the text protocol: the socket path is
 # turned off for this shell.
+#
+# The reply is read in blocks (sysread), not lines: `read` on a socket
+# makes one system call per byte, which cost ~0.4 ms per KB — 29 ms for a
+# 400-row `aws ` reply, slower than forking `nerv` (scripts/bench-socket.zsh).
+# Blocks are joined as bytes, so a character split between two blocks
+# comes back whole. Rows never hold \x1f (wire_field escapes it), so
+# `\x1fend\t<seq>\t` only ever starts an end line.
 __nerv_sock_read() {
-  local seq=$1 line rest
+  # Bytes, not characters: every test and cut below is on byte offsets,
+  # and character-aware string operations cost ~1 ms each on a 70 KB
+  # reply. Rows are stored as the same bytes either way.
+  setopt localoptions no_multibyte
+  local seq=$1 chunk scan=$__NERV_SOCK_BUF
+  local endpfx=$'\x1f'end$'\t'
+  local mark=$endpfx$seq$'\t'
+  local -i found=0 e s
+  # Blocks go in an array and are joined once: appending each one to a
+  # string copies the whole string, so the cost grew with every block.
+  local -a blocks=("$__NERV_SOCK_BUF")
   __NERV_SOCK_LINES=()
+  # Each test looks at the new block only (with a few bytes of the one
+  # before, so a marker split between blocks is still seen): testing the
+  # whole buffer per block is quadratic.
   while :; do
-    if ! IFS= read -r -t $2 -u $__NERV_SOCK_FD line; then
+    # The end line is almost always the tail of the block: look there
+    # before scanning the whole of it.
+    (( found )) || [[ ${scan[-64,-1]} != *"$mark"* && $scan != *"$mark"* ]] || found=1
+    # The end line is whole once a newline follows the marker; the
+    # split below finds out.
+    if (( found )) && [[ $scan == *$'\n'* ]]; then
+      if (( ${#blocks} == 2 )) && [[ -z ${blocks[1]} ]]; then
+        # One block, nothing carried: split it as it is, no copy.
+        __NERV_SOCK_LINES=("${(@f)chunk}")
+      else
+        __NERV_SOCK_LINES=("${(@f)${(j::)blocks}}")
+      fi
+      # The usual shape: the end line, then the empty field after its
+      # newline. Anything else (bytes of a later reply) takes the search.
+      e=$(( ${#__NERV_SOCK_LINES} - 1 ))
+      [[ ${__NERV_SOCK_LINES[e]} == "$mark"* && -z ${__NERV_SOCK_LINES[-1]} ]] \
+        || e=${__NERV_SOCK_LINES[(i)${(b)mark}*]}
+      (( e < ${#__NERV_SOCK_LINES} )) && break
+      __NERV_SOCK_LINES=()
+    elif (( ! found )) && [[ ${blocks[1]} == '{"kind":'* || $scan == *$'\n''{"kind":'* ]]; then
+      # A JSON reply: only a daemon from before the text protocol sends
+      # one to a text request. No completion row starts this way.
+      __nerv_sock_close
+      __NERV_SOCK_OK=0
+      return 1
+    fi
+    if ! sysread -t $2 -s 262144 -i $__NERV_SOCK_FD chunk; then
       __nerv_sock_close
       return 1
     fi
-    case $line in
-      $'\x1f'end$'\t'*)
-        rest=${line#*$'\t'}
-        if [[ ${rest%%$'\t'*} == "$seq" ]]; then
-          REPLY=${rest##*$'\t'}
-          return 0
-        fi
-        __NERV_SOCK_LINES=() ;;
-      '{"kind":'*)
-        # A JSON reply: only a daemon from before the text protocol sends
-        # one to a text request. No completion row starts this way.
-        __nerv_sock_close
-        __NERV_SOCK_OK=0
-        return 1 ;;
-      *) __NERV_SOCK_LINES+=("$line") ;;
-    esac
+    scan=${scan[-24,-1]}$chunk
+    blocks+=("$chunk")
   done
+  REPLY=${__NERV_SOCK_LINES[e]#$mark}
+  # What follows the end line waits for the next read; "${(@f)…}" keeps
+  # empty fields, so joining it back gives the bytes as they came.
+  __NERV_SOCK_BUF=${(pj:\n:)__NERV_SOCK_LINES[e+1,-1]}
+  __NERV_SOCK_LINES[e,-1]=()
+  # Late replies ahead of this one: drop through the last end line
+  # before it, rows and all.
+  s=${__NERV_SOCK_LINES[(I)${(b)endpfx}*]}
+  (( s )) && __NERV_SOCK_LINES[1,s]=()
+  return 0
 }
 
 # One request and its reply: "$1" = read bound, the rest = fields after
@@ -1316,7 +1365,11 @@ __nerv_complete() {
   __nerv_expand_alias_line "$LBUFFER"
   local send_line="$REPLY"
 
+  # Reply rows, empty lines dropped. The socket hands them over as an
+  # array already; joining and splitting them again cost 2 ms on a
+  # 400-row reply (scripts/bench-socket.zsh, `big split`).
   local resp
+  local -a rlines
   # NERV_COMPSYS=0 turns the shell-completion fallback off: no flag, so
   # the exit codes stay the pre-fallback ones.
   local -a compsys_flag=(--compsys)
@@ -1326,7 +1379,7 @@ __nerv_complete() {
   # bound is generous. The fork path answers the same rows.
   if __nerv_sock_call 2 complete "$send_line" ${#send_line} "${PWD:A}" \
        "$__NERV_PREV_CMD" "$LBUFFER" "${compsys_flag:+c}"; then
-    resp=${(pj:\n:)__NERV_SOCK_LINES}
+    rlines=("${(@)__NERV_SOCK_LINES:#}")
     rc=$REPLY
   else
     # NERV_PREV / NERV_TYPED feed the ranked ghost and stay out of argv.
@@ -1334,6 +1387,8 @@ __nerv_complete() {
     resp=$(NERV_PREV="$__NERV_PREV_CMD" NERV_TYPED="$LBUFFER" \
            "$__NERV_BIN" _complete $compsys_flag "$send_line" ${#send_line} 2>/dev/null)
     rc=$?
+    rlines=("${(@f)resp}")
+    rlines=("${(@)rlines:#}")
   fi
   # rc 4-6 are successes (`complete_exit_code` in nerv-cli): 4 = the typed
   # token already names one of the candidates (see the default selection
@@ -1392,11 +1447,8 @@ __nerv_complete() {
     zle -M ""
   fi
   if [[ -n "${NERV_DEBUG:-}" ]]; then
-    print -r -- "  complete: got $(print -r -- "$resp" | wc -l | tr -d ' ') lines" >> /tmp/nerv-debug.log
+    print -r -- "  complete: got ${#rlines} lines" >> /tmp/nerv-debug.log
   fi
-
-  local -a rlines=("${(@f)resp}")
-  rlines=("${(@)rlines:#}")
 
   # First row `\x1fghost\t<command>`: the daemon ranked the history. Its
   # answer wins over `$history`, "nothing" included — an absent row means
