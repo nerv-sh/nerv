@@ -90,11 +90,22 @@ impl MissCounter {
     /// per `record`), mirroring the frecency store.
     pub fn load(path: &std::path::Path) -> Self {
         let mut map: HashMap<String, Entry> = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                if let Some((name, entry)) = parse_row(line) {
-                    map.insert(name, entry);
+        // Unreadable ≠ empty: see `FrecencyStore::load`.
+        let mut saved = true;
+        match crate::paths::read_store_lines(path) {
+            Ok(lines) => {
+                for line in lines.iter().flatten() {
+                    if let Some((name, entry)) = parse_row(line) {
+                        map.insert(name, entry);
+                    }
                 }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[nerv] cannot read {} ({e}) — spec misses from this session will not be saved",
+                    path.display()
+                );
+                saved = false;
             }
         }
         let dirty = map.len() > MAX_ENTRIES;
@@ -109,7 +120,7 @@ impl MissCounter {
             map = rows.into_iter().collect();
         }
         Self {
-            path: Some(path.to_path_buf()),
+            path: saved.then(|| path.to_path_buf()),
             state: Mutex::new(State {
                 table: map,
                 dirty,
@@ -624,5 +635,40 @@ mod tests {
         let c = MissCounter::load(&path);
         assert_eq!(c.prune_with(&|_| false), 0);
         assert!(!path.exists(), "no rows → nothing to write");
+    }
+}
+
+#[cfg(test)]
+mod read_safety_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn store_read_safety_misses_keeps_rows_around_a_bad_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("misses.tsv");
+        let mut bytes = b"zeph\t4\t100\n".to_vec();
+        bytes.extend_from_slice(b"\xff\t1\t1\n");
+        bytes.extend_from_slice(b"aic2\t2\t100\n");
+        std::fs::write(&path, bytes).unwrap();
+
+        let m = MissCounter::load(&path);
+
+        assert_eq!(m.len(), 2, "rows lost: {:?}", m.top_n(5));
+    }
+
+    #[test]
+    fn store_read_safety_misses_unreadable_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("misses.tsv");
+        std::fs::write(&path, "zeph\t4\t100\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let m = MissCounter::load(&path);
+        m.record("other");
+        m.flush_now();
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "zeph\t4\t100\n");
     }
 }

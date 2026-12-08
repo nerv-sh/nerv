@@ -60,6 +60,8 @@ if [[ -r "$HOME/Library/Caches/nerv/init.zsh" ]] && source "$HOME/Library/Caches
 - `Version` / `Installed` 메타 라인은 갱신 시 덮어쓴다.
 - 마커 사이 라인은 `nerv init zsh` 출력으로 *완전 대체* 한다 (사용자 수정 무효).
 - `nerv init zsh` 를 여러 번 실행해도 마커 블록은 **항상 1개만** 존재해야 한다.
+- **rc 를 못 읽으면 쓰지 않는다.** 파일이 없을 때만 빈 rc 로 본다. 그 외 읽기 실패(UTF-8 이 아닌 바이트, 권한 등)와, 시작 마커 뒤에 종료 마커가 없는 rc 는 `nerv init` 이 건드리지 않는다 — `[nerv] … — left it unchanged; …` 1줄을 stderr 로 내고 블록은 stdout 으로만 낸다. 미종결 블록을 지우면 시작 마커 뒤 사용자 줄까지 사라지기 때문이다 (uninstall 은 §4 대로 끝까지 지운다 — 백업이 있다).
+- **symlink rc 는 symlink 로 남는다.** dotfiles 로 관리하는 `~/.zshrc -> <repo>/zshrc` 에 init 갱신·uninstall 이 쓸 때, 쓰기는 링크가 가리키는 파일에 닿고 링크는 그대로다 (`paths::write_atomic` 이 링크를 따라간 뒤 그 파일 옆에서 temp+rename).
 
 **v0.6 구현 매핑**: 마커 블록의 쓰기/탐지/삭제는 `crates/nerv-shell` (자작, 마커 상수 `MARKER_START` / `MARKER_END` + 4 unit test) 이 권위이며, 블록 본문은 `eval` 1줄이다. `crates/nerv-integrations` (upstream fig_integrations 흡수분) 의 `pre.sh` / `post.zsh` 는 마커 블록에 포함된 적이 없어 크레이트째 제거. CLAUDE.md §4 invariant 의 "marker 교체 필수" 행 참조.
 
@@ -198,6 +200,22 @@ THEN:
   - 종료 코드 0
   - stderr 에 "warning: daemon required SIGKILL" 1줄
 ```
+
+### 7.5b 읽을 수 없는 rc · symlink rc
+
+```
+GIVEN: ~/.zshrc 에 UTF-8 이 아닌 바이트가 있고 마커 블록이 있다
+WHEN: nerv uninstall
+THEN:
+  - ~/.zshrc 바이트 불변, exit code 1
+  - "no marker blocks found" 를 출력하지 않는다 (읽기·백업·쓰기 실패 어느 것이든)
+
+GIVEN: ~/.zshrc 가 dotfiles 레포 파일을 가리키는 symlink 이고 마커 블록이 있다
+WHEN: nerv uninstall (또는 버전이 바뀐 뒤 nerv init zsh)
+THEN: ~/.zshrc 는 여전히 symlink, 블록 제거(갱신)는 레포 파일에 반영된다
+```
+
+검증 = `crates/nerv-cli/tests/rc_rewrite.rs`.
 
 ### 7.6 권한 부족 (write protected file)
 

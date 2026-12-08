@@ -376,9 +376,17 @@ impl HistoryStore {
         let mut agg = Aggregates::default();
         // Streamed: holding the whole file as one string would add its
         // size (several MB at the cap) to the daemon's peak for nothing.
+        // Split on bytes, not `lines()`: a non-UTF-8 line is skipped on
+        // its own instead of ending the read for every row after it.
         if let Ok(f) = std::fs::File::open(path) {
-            for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-                if let Some(e) = parse_row(&line) {
+            for raw in std::io::BufReader::new(f)
+                .split(b'\n')
+                .map_while(Result::ok)
+            {
+                let Ok(line) = std::str::from_utf8(&raw) else {
+                    continue;
+                };
+                if let Some(e) = parse_row(line.trim_end_matches('\r')) {
                     agg.add(&e);
                 }
             }
@@ -666,8 +674,7 @@ impl HistoryStore {
     /// so every caller is safe — never call it holding the lock.
     fn compact(&self, path: &Path) -> std::io::Result<()> {
         let _lock = FileLock::acquire(path)?;
-        let text = std::fs::read_to_string(path)?;
-        let rows: Vec<&str> = text.lines().filter(|l| parse_row(l).is_some()).collect();
+        let rows = read_row_lines(path)?.unwrap_or_default();
         let kept = &rows[rows.len().saturating_sub(ROW_KEEP)..];
         let mut out = kept.join("\n");
         out.push('\n');
@@ -708,11 +715,11 @@ impl HistoryStore {
         // Read the file, not the aggregates: another process may have
         // written since this store loaded.
         let existing: Vec<Entry> = match &self.path {
-            Some(path) => match std::fs::read_to_string(path) {
-                Ok(text) => text.lines().filter_map(parse_row).collect(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e),
-            },
+            Some(path) => read_row_lines(path)?
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|l| parse_row(l))
+                .collect(),
             None => Vec::new(),
         };
         if existing.iter().any(|e| e.cwd.is_empty()) {
@@ -865,6 +872,31 @@ fn unescape(s: &str) -> String {
         }
     }
     out
+}
+
+/// The file's parseable rows, streamed (no whole-file buffer). A line
+/// that is not UTF-8 is skipped on its own — reading the file as one
+/// `String` failed every compaction and import once a single bad byte
+/// landed in it. `Ok(None)` when the file does not exist.
+fn read_row_lines(path: &Path) -> std::io::Result<Option<Vec<String>>> {
+    use std::io::BufRead;
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut rows = Vec::new();
+    for raw in std::io::BufReader::new(f).split(b'\n') {
+        let raw = raw?;
+        let Ok(line) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let line = line.trim_end_matches('\r');
+        if parse_row(line).is_some() {
+            rows.push(line.to_string());
+        }
+    }
+    Ok(Some(rows))
 }
 
 pub fn format_row(e: &Entry) -> String {
@@ -1717,6 +1749,48 @@ mod tests {
             grew < 40 << 20,
             "loading 100k rows grew RSS by {} MiB",
             grew >> 20
+        );
+    }
+}
+
+#[cfg(test)]
+mod read_safety_tests {
+    use super::*;
+
+    /// `map_while(Result::ok)` stopped at the first non-UTF-8 line, so
+    /// every row after it vanished from the aggregates.
+    #[test]
+    fn store_read_safety_history_keeps_rows_after_a_bad_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.tsv");
+        let mut bytes = b"1\t0\t/tmp\t\tls\t\n".to_vec();
+        bytes.extend_from_slice(b"2\t0\t/tmp\t\tcat \xff\t\n");
+        bytes.extend_from_slice(b"3\t0\t/tmp\t\tgit status\t\n");
+        std::fs::write(&path, bytes).unwrap();
+
+        let h = HistoryStore::load(&path);
+
+        assert_eq!(h.len(), 2);
+    }
+
+    /// The import reads the file to look for an earlier seed; a bad line
+    /// there made it fail with InvalidData on every shell start.
+    #[test]
+    fn store_read_safety_history_import_tolerates_a_bad_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.tsv");
+        let mut bytes = b"1\t0\t/tmp\t\tls\t\n".to_vec();
+        bytes.extend_from_slice(b"2\t0\t/tmp\t\tcat \xff\t\n");
+        std::fs::write(&path, bytes).unwrap();
+        let histfile = dir.path().join("zsh_history");
+        std::fs::write(&histfile, ": 1:0;echo hi\n").unwrap();
+
+        let h = HistoryStore::load(&path);
+
+        assert_eq!(
+            h.import_zsh_history(&histfile).unwrap(),
+            1,
+            "rows with a cwd are not a seed, so the import runs past the bad line"
         );
     }
 }
