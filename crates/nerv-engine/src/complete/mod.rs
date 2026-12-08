@@ -3167,8 +3167,8 @@ fn infer_filepaths_kind_from_opt_names(opt: Option<&crate::spec_parser::Opt>) ->
     None
 }
 
-type GeneratorCacheKey = (Vec<String>, Option<PathBuf>);
-type GeneratorCacheMap = HashMap<GeneratorCacheKey, GenEntry>;
+pub(crate) type GeneratorCacheKey = (Vec<String>, Option<PathBuf>);
+pub(crate) type GeneratorCacheMap = HashMap<GeneratorCacheKey, GenEntry>;
 
 /// One memoized generator result, with the lifetime it earned.
 ///
@@ -3181,14 +3181,14 @@ type GeneratorCacheMap = HashMap<GeneratorCacheKey, GenEntry>;
 /// a list of which commands are which — a list that would rot — the
 /// entry keeps the TTL its own compute time earned.
 #[derive(Debug, Clone)]
-struct GenEntry {
+pub(crate) struct GenEntry {
     at: std::time::Instant,
     ttl: std::time::Duration,
-    outcome: Option<Vec<String>>,
+    pub(crate) outcome: Option<Vec<String>>,
 }
 
 impl GenEntry {
-    fn fresh(&self) -> bool {
+    pub(crate) fn fresh(&self) -> bool {
         self.at.elapsed() < self.ttl
     }
 
@@ -3242,51 +3242,62 @@ const GENERATOR_SYNC_WAIT: std::time::Duration = std::time::Duration::from_milli
 /// generator outranks every row of a later one.
 const GENERATOR_BAND: u32 = 10_000;
 
-/// Keys with a populator thread currently computing, so concurrent
-/// keystrokes don't spawn a second subprocess for the same generator.
+/// In-flight slots of [`cached_arm`] — a slot is usually the cache key,
+/// and for Tier C the closure line without the token being typed — so
+/// concurrent keystrokes don't spawn a second subprocess for the same
+/// generator.
 /// A Drop guard in the populator clears the entry even on panic.
 static GENERATOR_INFLIGHT: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<GeneratorCacheKey>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-type RawScriptCacheMap =
-    HashMap<Vec<String>, (std::time::Instant, std::time::Duration, Option<String>)>;
-
 /// Process-wide cache for `ScriptWithJsonPath` raw stdout, keyed by script
-/// argv. Hits keep the fixed 5s TTL; misses (spawn failure, timeout,
-/// empty output) are negative entries whose TTL is earned from the
-/// measured compute via [`GenEntry::ttl_for`] — a fast failure costs 5s,
-/// only an overrun earns 60s. Same size / eviction policy as
-/// [`GENERATOR_CACHE`]; separate because the value is the verbatim blob
-/// (not post-processed lines).
-static SCRIPT_RAW_CACHE: std::sync::LazyLock<std::sync::Mutex<RawScriptCacheMap>> =
+/// argv (no cwd: the script runs in the daemon cwd). The value is the
+/// verbatim blob as a one-element list, not post-processed lines. Its own
+/// map, not [`GENERATOR_CACHE`], so blobs (up to [`GENERATOR_MAX_BYTES`])
+/// never evict Tier B entries. Policy [`ArmTtl::FixedHits`].
+static SCRIPT_RAW_CACHE: std::sync::LazyLock<std::sync::Mutex<GeneratorCacheMap>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// Insert a raw-script `outcome` (hit or memoized miss) under `key`,
-/// evicting the oldest entry past the size cap.
-fn store_script_raw(key: Vec<String>, outcome: Option<String>, ttl: std::time::Duration) {
-    if let Ok(mut cache) = SCRIPT_RAW_CACHE.lock() {
-        if cache.len() >= GENERATOR_CACHE_MAX {
-            if let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, (t, _, _))| *t)
-                .map(|(k, _)| k.clone())
-            {
-                cache.remove(&oldest);
-            }
+/// How long a stored outcome of a [`cached_arm`] stays fresh.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ArmTtl {
+    /// Hits and misses both earn their TTL from the compute time
+    /// ([`GenEntry::ttl_for`]) — Tier B lists, which rarely change.
+    Earned,
+    /// Hits keep the fixed [`GENERATOR_CACHE_TTL`] so a change (a new
+    /// workspace member, a new bucket) is never hidden for a minute; only
+    /// misses earn the long TTL from an overrun.
+    FixedHits,
+    /// Every outcome, hit or miss, keeps [`GENERATOR_CACHE_TTL`] — Tier C
+    /// closures, whose misses are often a passing network failure that
+    /// should not hide the completion for a minute. Only Tier C uses it,
+    /// so it exists only with the `quickjs` feature.
+    #[cfg(feature = "quickjs")]
+    Fixed,
+}
+
+impl ArmTtl {
+    fn ttl(self, hit: bool, elapsed: std::time::Duration) -> std::time::Duration {
+        match self {
+            #[cfg(feature = "quickjs")]
+            ArmTtl::Fixed => GENERATOR_CACHE_TTL,
+            ArmTtl::FixedHits if hit => GENERATOR_CACHE_TTL,
+            _ => GenEntry::ttl_for(elapsed),
         }
-        cache.insert(key, (std::time::Instant::now(), ttl, outcome));
     }
 }
 
-/// Insert `outcome` (a hit or a memoized miss) into [`GENERATOR_CACHE`]
-/// under `key`, evicting the oldest entry past the size cap.
-fn store_generator_result(
+/// Insert `outcome` (a hit or a memoized miss) into `cache` under
+/// `key`, evicting the oldest entry past the size cap.
+fn store_arm_result(
+    cache: &std::sync::Mutex<GeneratorCacheMap>,
+    ttl: ArmTtl,
     key: GeneratorCacheKey,
     outcome: Option<Vec<String>>,
     elapsed: std::time::Duration,
 ) {
-    if let Ok(mut cache) = GENERATOR_CACHE.lock() {
+    if let Ok(mut cache) = cache.lock() {
         if cache.len() >= GENERATOR_CACHE_MAX {
             if let Some(oldest) = cache
                 .iter()
@@ -3300,7 +3311,7 @@ fn store_generator_result(
             key,
             GenEntry {
                 at: std::time::Instant::now(),
-                ttl: GenEntry::ttl_for(elapsed),
+                ttl: ttl.ttl(outcome.is_some(), elapsed),
                 outcome,
             },
         );
@@ -3362,27 +3373,33 @@ where
     rx.recv_timeout(window).unwrap_or(None)
 }
 
-/// TTL-memo over [`GENERATOR_CACHE`] for Tier B / native generator output.
-/// Fresh hit → serve it; expired entry → serve stale while a background
-/// populator refreshes; cold/missed key → defer to the populator (see
-/// [`spawn_populator_and_maybe_wait`]), so the per-keystroke path never
-/// blocks on a slow subprocess. Shared by the subprocess template path and
-/// the in-process native generators below.
-fn cached_generator_lines(
+/// The one cache-and-defer path every generator arm goes through (Tier B
+/// templates, native walkers, raw script blobs, `cargo metadata`, Tier C
+/// closures): the keystroke never waits on a slow compute.
+///
+/// Fresh hit in `cache` → serve it. Expired entry → serve it stale while a
+/// background populator refreshes. No entry → `fallback` may name a stale
+/// value from a neighbouring key (Tier C: the same closure one typed
+/// character earlier); without one the keystroke waits at most
+/// [`GENERATOR_SYNC_WAIT`] (see [`spawn_populator_and_maybe_wait`]). One
+/// populator per `slot` at a time ([`GENERATOR_INFLIGHT`]) — usually the
+/// key itself; Tier C passes the closure's slot so fast typing runs one
+/// closure at a time, not one per character. A keystroke whose slot is
+/// still computing serves the stale value or nothing.
+pub(crate) fn cached_arm(
+    cache: &'static std::sync::Mutex<GeneratorCacheMap>,
+    ttl: ArmTtl,
     key: GeneratorCacheKey,
+    slot: GeneratorCacheKey,
+    fallback: impl FnOnce(&GeneratorCacheMap) -> Option<Vec<String>>,
     compute: impl FnOnce() -> Option<Vec<String>> + Send + 'static,
 ) -> Option<Vec<String>> {
-    // Fresh hit → serve immediately. An expired entry is kept as `stale`
-    // and served while a refresh runs (stale-while-revalidate — no empty
-    // flash on the 5s refresh, no waiting on a slow generator at the TTL
-    // boundary; see `spawn_populator_and_maybe_wait`).
     let mut stale: Option<Vec<String>> = None;
-    if let Ok(cache) = GENERATOR_CACHE.lock() {
-        if let Some(entry) = cache.get(&key) {
-            if entry.fresh() {
-                return entry.outcome.clone();
-            }
-            stale = entry.outcome.clone();
+    if let Ok(map) = cache.lock() {
+        match map.get(&key) {
+            Some(entry) if entry.fresh() => return entry.outcome.clone(),
+            Some(entry) => stale = entry.outcome.clone(),
+            None => stale = fallback(&map),
         }
     }
     // Claim the in-flight slot. If a populator is already running for
@@ -3390,27 +3407,41 @@ fn cached_generator_lines(
     // populator's result lands on a later keystroke.
     let claimed = GENERATOR_INFLIGHT
         .lock()
-        .map(|mut s| s.insert(key.clone()))
+        .map(|mut s| s.insert(slot.clone()))
         .unwrap_or(false);
     if !claimed {
         return stale;
     }
-    let store_key = key.clone();
-    let release_key = key;
     spawn_populator_and_maybe_wait(
         stale,
         GENERATOR_SYNC_WAIT,
         move || {
             if let Ok(mut s) = GENERATOR_INFLIGHT.lock() {
-                s.remove(&release_key);
+                s.remove(&slot);
             }
         },
         move || {
             let started = std::time::Instant::now();
             let outcome = compute();
-            store_generator_result(store_key, outcome.clone(), started.elapsed());
+            store_arm_result(cache, ttl, key, outcome.clone(), started.elapsed());
             outcome
         },
+    )
+}
+
+/// [`cached_arm`] over [`GENERATOR_CACHE`] for Tier B / native generator
+/// output.
+fn cached_generator_lines(
+    key: GeneratorCacheKey,
+    compute: impl FnOnce() -> Option<Vec<String>> + Send + 'static,
+) -> Option<Vec<String>> {
+    cached_arm(
+        &GENERATOR_CACHE,
+        ArmTtl::Earned,
+        key.clone(),
+        key,
+        |_| None,
+        compute,
     )
 }
 
@@ -3474,13 +3505,28 @@ const GENERATOR_MAX_BYTES: u64 = 256 * 1024;
 /// `buf_cap` sets the initial Vec capacity; pick the rough expected
 /// payload size to avoid reallocs (8 KB for line-shaped Fig
 /// generators, 64 KB for blob payloads like `cargo metadata`).
+///
+/// Spawns `command` itself — stdin null, stdout piped, stderr null — in
+/// its own process group, so the timeout kills what `sh -c` forked too
+/// (a pipeline's `aws … | head`), not only the direct child. A killed
+/// direct child alone leaves the grandchild holding the stdout pipe, and
+/// the reader thread with it.
 pub(crate) fn spawn_with_timeout(
-    mut child: std::process::Child,
+    command: &mut std::process::Command,
     buf_cap: usize,
 ) -> Option<Vec<u8>> {
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::Duration;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -3488,17 +3534,56 @@ pub(crate) fn spawn_with_timeout(
         let _ = stdout.take(GENERATOR_MAX_BYTES).read_to_end(&mut buf);
         let _ = tx.send(buf);
     });
+    let deadline = std::time::Instant::now() + Duration::from_millis(GENERATOR_TIMEOUT_MS);
     match rx.recv_timeout(Duration::from_millis(GENERATOR_TIMEOUT_MS)) {
         Ok(buf) => {
-            let _ = child.wait();
+            // Stdout closed, but the child may run on (`exec >&-; sleep`):
+            // never wait past the same deadline, or the populator — and the
+            // key's in-flight slot — would hang with it.
+            reap_by(&mut child, deadline);
             Some(buf)
         }
         Err(_) => {
-            let _ = child.kill();
+            kill_group(&mut child);
             let _ = child.wait();
             None
         }
     }
+}
+
+/// Reap `child` once it exits, or kill its group at `deadline`.
+pub(crate) fn reap_by(child: &mut std::process::Child, deadline: std::time::Instant) {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                // EOF can land just before the exit is reapable; poll
+                // finely so a fast generator pays at most ~1ms here.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            _ => {
+                kill_group(child);
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+/// SIGKILL the process group [`spawn_with_timeout`] put `child` at the
+/// head of. The child is not yet reaped, so its pid — the group id —
+/// cannot have been reused. Falls back to killing the child alone if the
+/// group signal fails.
+pub(crate) fn kill_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `killpg` only sends a signal. `pgid` is our own
+        // unreaped child, spawned with `process_group(0)`, so the group
+        // holds that child and what it forked — never the daemon.
+        if unsafe { libc::killpg(pgid, libc::SIGKILL) } == 0 {
+            return;
+        }
+    }
+    let _ = child.kill();
 }
 
 /// Cap unbounded `git log` / `git rev-list` history walks so they stay
@@ -3532,7 +3617,7 @@ fn cap_git_history(script: &[String]) -> Vec<String> {
 }
 
 fn execute_template_generator(script: &[String], cwd: Option<&Path>) -> Option<Vec<String>> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     if script.is_empty() {
         return None;
     }
@@ -3550,19 +3635,14 @@ fn execute_template_generator(script: &[String], cwd: Option<&Path>) -> Option<V
     let bin = capped.first()?;
     let args = &capped[1..];
     let mut command = Command::new(bin);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.args(args);
     // Spawn in the client shell's cwd so cwd-sensitive generators (git
     // branch/log/remote, …) reflect the user's repo, not nervd's process
     // directory (§4 IPC cwd invariant). None → inherit the daemon cwd.
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    let child = command.spawn().ok()?;
-    let buf = spawn_with_timeout(child, 8192)?;
+    let buf = spawn_with_timeout(&mut command, 8192)?;
     // Don't gate on exit status alone — many Fig generators run
     // `find $i ...` over `$PATH`-derived dirs that may not all exist,
     // so the script exits non-zero on the missing-path case even
@@ -3603,47 +3683,31 @@ fn execute_template_generator(script: &[String], cwd: Option<&Path>) -> Option<V
 /// bypass it. 64 KB initial capacity (cargo metadata clears 70 KB on real
 /// workspaces); `read_to_end` grows past it regardless.
 fn cached_script_raw(script: &[String]) -> Option<String> {
-    use std::process::{Command, Stdio};
-    if script.is_empty() {
-        return None;
-    }
-    let key = script.to_vec();
-    if let Ok(cache) = SCRIPT_RAW_CACHE.lock() {
-        if let Some((stamp, ttl, blob)) = cache.get(&key) {
-            if stamp.elapsed() < *ttl {
-                return blob.clone();
-            }
-        }
-    }
-    let started = std::time::Instant::now();
-    let bin = script.first()?;
-    let child = match Command::new(bin)
-        .args(&script[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => {
-            store_script_raw(key, None, GenEntry::ttl_for(started.elapsed()));
-            return None;
-        }
-    };
-    let buf = match spawn_with_timeout(child, 65_536) {
-        Some(buf) => buf,
-        None => {
-            store_script_raw(key, None, GenEntry::ttl_for(started.elapsed()));
-            return None;
-        }
-    };
+    let (bin, args) = script.split_first()?;
+    let mut command = std::process::Command::new(bin);
+    command.args(args);
+    let key: GeneratorCacheKey = (script.to_vec(), None);
+    cached_arm(
+        &SCRIPT_RAW_CACHE,
+        ArmTtl::FixedHits,
+        key.clone(),
+        key,
+        |_| None,
+        move || run_blob(command),
+    )
+    .and_then(|blob| blob.into_iter().next())
+}
+
+/// Spawn `command` with stdout piped and return its whole stdout as a
+/// one-element list — the blob shape [`SCRIPT_RAW_CACHE`] and
+/// [`CARGO_METADATA_CACHE`] store. Spawn failure, timeout and empty
+/// output are all `None` (memoized as a miss).
+fn run_blob(mut command: std::process::Command) -> Option<Vec<String>> {
+    let buf = spawn_with_timeout(&mut command, 65_536)?;
     if buf.is_empty() {
-        store_script_raw(key, None, GenEntry::ttl_for(started.elapsed()));
         return None;
     }
-    let blob = String::from_utf8_lossy(&buf).into_owned();
-    store_script_raw(key, Some(blob.clone()), GENERATOR_CACHE_TTL);
-    Some(blob)
+    Some(vec![String::from_utf8_lossy(&buf).into_owned()])
 }
 
 /// Split a multi-column Tier B output line into `(insertion, display)`.
@@ -3868,11 +3932,57 @@ fn build_aws_list_command(
 // Well-known generator: package.json scripts (npm/yarn/pnpm/bun/rushx/nr)
 // ---------------------------------------------------------------------------
 
-type PackageJsonCacheMap =
-    HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<(String, String)>)>;
+/// Per-file cache keyed on mtime, behind [`read_mtime_cached`].
+pub(super) type MtimeCache<T> = std::sync::Mutex<HashMap<PathBuf, (FileStamp, T)>>;
 
-static PACKAGE_JSON_CACHE: std::sync::LazyLock<std::sync::Mutex<PackageJsonCacheMap>> =
+/// What [`read_mtime_cached`] compares to decide a file was rewritten:
+/// mtime and length, so a same-mtime rewrite of another size (`cp -p`)
+/// still re-reads.
+type FileStamp = (std::time::SystemTime, u64);
+
+/// Parsed `package.json` files, shared by the scripts and deps generators.
+static PACKAGE_JSON_CACHE: std::sync::LazyLock<MtimeCache<std::sync::Arc<serde_json::Value>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Read and parse `path` through `cache`, keyed on its mtime and length:
+/// the same stamp answers from the cache without reading the file; a new
+/// one is a rewrite, so read and parse again. A file that fails to parse
+/// is not cached. At most [`GENERATOR_CACHE_MAX`] files are kept — a
+/// long-lived daemon walks through many projects.
+pub(super) fn read_mtime_cached<T: Clone>(
+    cache: &MtimeCache<T>,
+    path: &Path,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Option<T> {
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp: FileStamp = (meta.modified().ok()?, meta.len());
+    if let Ok(map) = cache.lock() {
+        if let Some((seen, value)) = map.get(path) {
+            if *seen == stamp {
+                return Some(value.clone());
+            }
+        }
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value = parse(&raw)?;
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= GENERATOR_CACHE_MAX && !map.contains_key(path) {
+            let evict = map.keys().next().cloned();
+            if let Some(evict) = evict {
+                map.remove(&evict);
+            }
+        }
+        map.insert(path.to_path_buf(), (stamp, value.clone()));
+    }
+    Some(value)
+}
+
+/// The parsed `package.json` at `path`, re-read only when it is rewritten.
+fn package_json_value(path: &Path) -> Option<std::sync::Arc<serde_json::Value>> {
+    read_mtime_cached(&PACKAGE_JSON_CACHE, path, |raw| {
+        serde_json::from_str(raw).ok().map(std::sync::Arc::new)
+    })
+}
 
 /// Walk up from CWD until a `package.json` is found, parse it, and
 /// return its `scripts` entries as `(name, command)`. Cached per file
@@ -3886,26 +3996,13 @@ fn package_json_scripts(cwd: Option<&std::path::Path>) -> Option<Vec<(String, St
 }
 
 fn package_json_scripts_in(start: &std::path::Path) -> Option<Vec<(String, String)>> {
-    let path = find_package_json(start)?;
-    let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
-    if let Ok(cache) = PACKAGE_JSON_CACHE.lock() {
-        if let Some((stamp, scripts)) = cache.get(&path) {
-            if *stamp == mtime {
-                return Some(scripts.clone());
-            }
-        }
-    }
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let v = package_json_value(&find_package_json(start)?)?;
     let scripts_obj = v.get("scripts")?.as_object()?;
     let mut scripts: Vec<(String, String)> = scripts_obj
         .iter()
         .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
         .collect();
     scripts.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Ok(mut cache) = PACKAGE_JSON_CACHE.lock() {
-        cache.insert(path, (mtime, scripts.clone()));
-    }
     Some(scripts)
 }
 
@@ -3917,9 +4014,7 @@ fn package_json_deps(cwd: Option<&std::path::Path>) -> Option<Vec<(String, &'sta
     let start = cwd
         .map(std::path::Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())?;
-    let path = find_package_json(&start)?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let v = package_json_value(&find_package_json(&start)?)?;
     let mut out: Vec<(String, &'static str)> = Vec::new();
     for (key, label) in &[
         ("dependencies", "dependency"),
@@ -3995,87 +4090,32 @@ fn cargo_targets(
     Some(out)
 }
 
-/// Per-cwd cache for `cargo metadata` raw output. Keyed by cwd
-/// (canonicalized). Hits keep the fixed 5s TTL so a workspace refresh
-/// (new member added) is never hidden for a minute; misses (spawn
-/// failure, timeout, empty output) are negative entries whose TTL is
-/// earned from the measured compute via [`GenEntry::ttl_for`].
-/// Lives separately from
-/// [`GENERATOR_CACHE`] because that cache splits stdout by lines
-/// and routes `{`-prefixed payloads through `extract_json_candidates`
-/// — both transforms would destroy the nested
+/// Per-cwd cache for `cargo metadata` raw output, keyed by the
+/// canonicalized cwd under a synthetic tag. Policy [`ArmTtl::FixedHits`]:
+/// a workspace refresh (new member added) is never hidden for a minute.
+/// Lives separately from [`GENERATOR_CACHE`] because that cache splits
+/// stdout by lines and routes `{`-prefixed payloads through
+/// `extract_json_candidates` — both transforms would destroy the nested
 /// `packages[*].targets[*]` structure cargo_targets needs.
-///
-/// Bounded with the same LRU policy as `GENERATOR_CACHE`
-/// ([`GENERATOR_CACHE_MAX`] entries, oldest-evicted on overflow)
-/// so a long-running daemon that the user `cd`s through dozens of
-/// cargo workspaces doesn't leak.
-type CargoMetadataCacheMap =
-    HashMap<std::path::PathBuf, (std::time::Instant, std::time::Duration, Option<String>)>;
-
-static CARGO_METADATA_CACHE: std::sync::LazyLock<std::sync::Mutex<CargoMetadataCacheMap>> =
+static CARGO_METADATA_CACHE: std::sync::LazyLock<std::sync::Mutex<GeneratorCacheMap>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// Insert a cargo-metadata `outcome` (hit or memoized miss) under `canon`,
-/// evicting the oldest entry past the size cap.
-fn store_cargo_metadata(
-    canon: std::path::PathBuf,
-    outcome: Option<String>,
-    ttl: std::time::Duration,
-) {
-    if let Ok(mut cache) = CARGO_METADATA_CACHE.lock() {
-        if cache.len() >= GENERATOR_CACHE_MAX {
-            if let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, (t, _, _))| *t)
-                .map(|(k, _)| k.clone())
-            {
-                cache.remove(&oldest);
-            }
-        }
-        cache.insert(canon, (std::time::Instant::now(), ttl, outcome));
-    }
-}
-
 fn cached_cargo_metadata(cwd: &std::path::Path) -> Option<String> {
-    use std::process::{Command, Stdio};
     let canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    if let Ok(cache) = CARGO_METADATA_CACHE.lock() {
-        if let Some((stamp, ttl, blob)) = cache.get(&canon) {
-            if stamp.elapsed() < *ttl {
-                return blob.clone();
-            }
-        }
-    }
-    let started = std::time::Instant::now();
-    let child = match Command::new("cargo")
+    let mut command = std::process::Command::new("cargo");
+    command
         .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(&canon)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => {
-            store_cargo_metadata(canon, None, GenEntry::ttl_for(started.elapsed()));
-            return None;
-        }
-    };
-    let buf = match spawn_with_timeout(child, 65_536) {
-        Some(buf) => buf,
-        None => {
-            store_cargo_metadata(canon, None, GenEntry::ttl_for(started.elapsed()));
-            return None;
-        }
-    };
-    if buf.is_empty() {
-        store_cargo_metadata(canon, None, GenEntry::ttl_for(started.elapsed()));
-        return None;
-    }
-    let blob = String::from_utf8_lossy(&buf).into_owned();
-    store_cargo_metadata(canon, Some(blob.clone()), GENERATOR_CACHE_TTL);
-    Some(blob)
+        .current_dir(&canon);
+    let key: GeneratorCacheKey = (vec!["<nerv:cargo-metadata>".to_string()], Some(canon));
+    cached_arm(
+        &CARGO_METADATA_CACHE,
+        ArmTtl::FixedHits,
+        key.clone(),
+        key,
+        |_| None,
+        move || run_blob(command),
+    )
+    .and_then(|blob| blob.into_iter().next())
 }
 
 /// Extract `{a|b|c}` enum-list suggestions from a Fig description
@@ -4167,7 +4207,7 @@ use self::aws::parse_aws_profiles;
 #[cfg(test)]
 use self::filepaths::{DIR_SUMMARY_ROWS, dir_summary, filepaths_at, human_size};
 #[cfg(test)]
-use self::zoxide::{z_history_file, zoxide_via_z_file};
+use self::zoxide::{z_file_rows, z_history_file, zoxide_via_z_file};
 
 /// ASCII case-insensitive prefix test for filename completion. Non-ASCII
 /// bytes compare exactly, so UTF-8 names stay correct; only ASCII letters
@@ -5317,9 +5357,18 @@ region = us-east-1
     /// (hit or memoized miss) before asserting on the now-warm cache —
     /// no fixed sleeps, so a loaded CI box can't race it.
     fn wait_for_generator_cache(key: &GeneratorCacheKey, timeout: std::time::Duration) {
+        wait_for_arm_cache(&GENERATOR_CACHE, key, timeout);
+    }
+
+    /// [`wait_for_generator_cache`] over any [`cached_arm`] cache.
+    fn wait_for_arm_cache(
+        cache: &std::sync::Mutex<GeneratorCacheMap>,
+        key: &GeneratorCacheKey,
+        timeout: std::time::Duration,
+    ) {
         let start = std::time::Instant::now();
         while start.elapsed() < timeout {
-            let fresh = GENERATOR_CACHE
+            let fresh = cache
                 .lock()
                 .is_ok_and(|c| c.get(key).is_some_and(|e| e.fresh()));
             if fresh {
@@ -6114,6 +6163,89 @@ region = us-east-1
         fs::remove_dir_all(&tmp).ok();
     }
 
+    /// Slice 04 (perf A, item 4): a big directory lists every row, in the
+    /// same order, but only the leading rows pay a `stat` for their size —
+    /// the daemon shows at most 500 rows (`MAX_SUGGESTIONS`).
+    #[test]
+    fn listing_reads_bounded_filepaths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let total = 505;
+        for i in 0..total {
+            std::fs::write(dir.path().join(format!("f{i:04}")), b"x").unwrap();
+        }
+        let rows = filepaths_at(Some(dir.path()), "", false).expect("listing");
+        assert_eq!(rows.len(), total, "every row stays");
+        let names: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "order unchanged");
+        assert!(
+            rows[..500].iter().all(|r| r.2.is_some()),
+            "leading rows keep their size"
+        );
+        assert!(
+            rows[500..].iter().all(|r| r.2.is_none()),
+            "rows past the shown window must not be stat'ed"
+        );
+    }
+
+    /// Slice 04 (perf A, item 7): `package_json_deps` re-reads the file
+    /// only when its mtime moves, like `package_json_scripts`.
+    #[test]
+    fn listing_reads_bounded_package_json_deps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pkg = dir.path().join("package.json");
+        std::fs::write(&pkg, r#"{"dependencies":{"alpha":"1"}}"#).unwrap();
+        let stamp = std::fs::metadata(&pkg).unwrap().modified().unwrap();
+        let names = |deps: Option<Vec<(String, &'static str)>>| {
+            deps.unwrap_or_default()
+                .into_iter()
+                .map(|d| d.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(package_json_deps(Some(dir.path()))), ["alpha"]);
+        // Same mtime: the cached parse answers, the file is not re-read.
+        // Same length as before, so only the mtime can tell them apart.
+        std::fs::write(&pkg, r#"{"dependencies":{"omega":"1"}}"#).unwrap();
+        let f = std::fs::File::options().write(true).open(&pkg).unwrap();
+        f.set_modified(stamp).unwrap();
+        assert_eq!(names(package_json_deps(Some(dir.path()))), ["alpha"]);
+        // A newer mtime is a rewrite: re-read.
+        f.set_modified(stamp + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(names(package_json_deps(Some(dir.path()))), ["omega"]);
+    }
+
+    /// Slice 04 (perf A, item 7): the zsh-z `~/.z` fallback re-reads the
+    /// file only when its mtime moves.
+    #[test]
+    fn listing_reads_bounded_z_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let z = dir.path().join("z");
+        std::fs::write(&z, "/home/u/alpha|3|1700000000\n").unwrap();
+        let stamp = std::fs::metadata(&z).unwrap().modified().unwrap();
+        let paths = || {
+            z_file_rows(&z)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(), ["/home/u/alpha"]);
+        // Same length as before, so only the mtime can tell them apart.
+        std::fs::write(&z, "/home/u/omega|3|1700000000\n").unwrap();
+        let f = std::fs::File::options().write(true).open(&z).unwrap();
+        f.set_modified(stamp).unwrap();
+        assert_eq!(
+            paths(),
+            ["/home/u/alpha"],
+            "same mtime answers from the cache"
+        );
+        f.set_modified(stamp + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(paths(), ["/home/u/omega"], "a newer mtime re-reads");
+    }
+
     /// `zoxide_via_z_file` parses `path|score|time` rows; a missing file
     /// is `None`, and an emptied `ZSHZ_DATA` falls through without
     /// panicking. (Single test fn: the env var is process-global.)
@@ -6157,18 +6289,67 @@ region = us-east-1
     /// no zombie by construction).
     #[test]
     fn spawn_with_timeout_kills_overrunning_child() {
-        use std::process::{Command, Stdio};
+        use std::process::Command;
         use std::time::{Duration, Instant};
         let start = Instant::now();
-        let child = Command::new("sh")
-            .args(["-c", "sleep 5"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("sh is available in test env");
-        assert!(spawn_with_timeout(child, 8192).is_none());
+        assert!(spawn_with_timeout(Command::new("sh").args(["-c", "sleep 5"]), 8192).is_none());
         assert!(
             start.elapsed() < Duration::from_secs(3),
             "overrunner not killed promptly"
+        );
+    }
+
+    /// Slice 03 (perf A, item 6): a timeout kills the whole process group,
+    /// not just `sh` — a grandchild holding the stdout pipe would
+    /// otherwise outlive it along with the reader thread. The test reads
+    /// the grandchild's pid from a file and waits for it to vanish.
+    #[test]
+    fn timeout_kills_process_group() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("pid");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            pid_file.display()
+        ));
+        assert!(spawn_with_timeout(&mut command, 8192).is_none());
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("sh wrote the grandchild pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        let stop = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only probes whether the pid exists.
+        let alive = || unsafe { libc::kill(pid, 0) } == 0;
+        while alive() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = alive();
+        if survived {
+            // SAFETY: the pid is the test's own `sleep`; don't leak it.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(!survived, "the grandchild outlived the generator timeout");
+    }
+
+    /// A child that closes stdout and runs on must not hold the populator
+    /// (and its key's in-flight slot) past the generator timeout.
+    #[test]
+    fn spawn_with_timeout_bounds_wait_after_eof() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let out = spawn_with_timeout(Command::new("sh").args(["-c", "exec >&-; sleep 5"]), 8192);
+        assert_eq!(
+            out,
+            Some(Vec::new()),
+            "the closed stdout is an empty capture"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "waited for the lingering child past the timeout"
         );
     }
 
@@ -6176,13 +6357,12 @@ region = us-east-1
     /// the capture stays bounded even when the child writes megabytes.
     #[test]
     fn spawn_with_timeout_bounds_fast_output() {
-        use std::process::{Command, Stdio};
-        let child = Command::new("sh")
-            .args(["-c", "head -c 1000000 /dev/zero"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("sh is available in test env");
-        let buf = spawn_with_timeout(child, 8192).expect("a fast producer is captured");
+        use std::process::Command;
+        let buf = spawn_with_timeout(
+            Command::new("sh").args(["-c", "head -c 1000000 /dev/zero"]),
+            8192,
+        )
+        .expect("a fast producer is captured");
         assert!(
             buf.len() <= 256 * 1024,
             "unbounded generator capture: {} bytes",
@@ -7900,18 +8080,86 @@ region = us-east-1
         assert!(!matches_filter("ch", "Che", None, MatchMode::Prefix));
     }
 
+    /// Slice 01 (perf A, item 2): a cold `ScriptWithJsonPath` script must
+    /// not hold the keystroke while it runs. Structural, not wall-clock:
+    /// the script touches a marker only after its sleep, so the call must
+    /// return while the marker is still absent, and the blob must land for
+    /// a later call.
+    #[test]
+    fn keystroke_never_blocks_script_raw() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("done");
+        let script = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("sleep 0.6; touch '{}'; echo ok", marker.display()),
+        ];
+        let first = cached_script_raw(&script);
+        assert!(
+            !marker.exists(),
+            "the call returned only after the script finished — it blocked"
+        );
+        assert_eq!(
+            first, None,
+            "a cold slow script serves nothing this keystroke"
+        );
+        let stop = Instant::now() + Duration::from_secs(10);
+        let mut got = None;
+        while got.is_none() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(20));
+            got = cached_script_raw(&script);
+        }
+        assert_eq!(
+            got.as_deref(),
+            Some("ok\n"),
+            "the blob lands for a later keystroke"
+        );
+    }
+
+    /// Concurrent cold keystrokes on one raw script start one child, not
+    /// one each: the blob caches share `cached_arm`'s in-flight slot.
+    #[test]
+    fn script_raw_cold_calls_spawn_once() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("runs");
+        let done = dir.path().join("done");
+        let script = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "echo run >> '{}'; sleep 0.3; touch '{}'; echo ok",
+                log.display(),
+                done.display()
+            ),
+        ];
+        for _ in 0..3 {
+            let _ = cached_script_raw(&script);
+        }
+        let stop = Instant::now() + Duration::from_secs(10);
+        while !done.exists() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(done.exists(), "the script never finished");
+        let runs = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(runs.lines().count(), 1, "one child per cold script");
+    }
+
     /// S-batch slice 02: a script that cannot spawn is a negative cache
     /// entry — the second call returns from cache without spawning.
     #[test]
     fn script_raw_caches_spawn_failures() {
         let script = vec!["nerv-nonexistent-binary-xyz".to_string()];
+        let key: GeneratorCacheKey = (script.clone(), None);
         assert_eq!(cached_script_raw(&script), None);
+        wait_for_arm_cache(&SCRIPT_RAW_CACHE, &key, std::time::Duration::from_secs(10));
         assert_eq!(cached_script_raw(&script), None);
         let cache = SCRIPT_RAW_CACHE.lock().unwrap();
-        let (_, ttl, outcome) = cache.get(&script).expect("negative entry stored");
-        assert_eq!(*outcome, None);
+        let entry = cache.get(&key).expect("negative entry stored");
+        assert_eq!(entry.outcome, None);
         // A fast failure earns the short TTL, never the 60s slow one.
-        assert_eq!(*ttl, GENERATOR_CACHE_TTL);
+        assert_eq!(entry.ttl, GENERATOR_CACHE_TTL);
     }
 
     /// S-batch slice 02: outside a workspace `cargo metadata` fails, and
@@ -7919,12 +8167,18 @@ region = us-east-1
     #[test]
     fn cargo_metadata_caches_failures_outside_workspace() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(cached_cargo_metadata(dir.path()), None);
-        assert_eq!(cached_cargo_metadata(dir.path()), None);
         let canon = dir.path().canonicalize().unwrap();
+        let key: GeneratorCacheKey = (vec!["<nerv:cargo-metadata>".to_string()], Some(canon));
+        assert_eq!(cached_cargo_metadata(dir.path()), None);
+        wait_for_arm_cache(
+            &CARGO_METADATA_CACHE,
+            &key,
+            std::time::Duration::from_secs(10),
+        );
+        assert_eq!(cached_cargo_metadata(dir.path()), None);
         let cache = CARGO_METADATA_CACHE.lock().unwrap();
-        let (_, _, outcome) = cache.get(&canon).expect("negative entry stored");
-        assert_eq!(*outcome, None);
+        let entry = cache.get(&key).expect("negative entry stored");
+        assert_eq!(entry.outcome, None);
     }
 
     /// S-batch slice 02 (review focus S2): TTL ownership — a fast compute

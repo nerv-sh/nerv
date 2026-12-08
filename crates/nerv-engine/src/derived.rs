@@ -318,8 +318,11 @@ fn man_text(bin: &Path) -> Option<String> {
 /// case never pays for the stderr scan.
 fn capture(mut cmd: std::process::Command) -> Option<(String, Vec<u8>)> {
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
     use std::sync::mpsc;
-    let mut child = cmd.spawn().ok()?;
+    // Own process group, so the timeout also kills what the tool forked
+    // (a pager, a wrapper script's child) — see `kill_group`.
+    let mut child = cmd.process_group(0).spawn().ok()?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let (tx, rx) = mpsc::channel::<(Vec<u8>, Vec<u8>)>();
@@ -334,13 +337,15 @@ fn capture(mut cmd: std::process::Command) -> Option<(String, Vec<u8>)> {
         }
         let _ = tx.send((o, e));
     });
+    let deadline = std::time::Instant::now() + HELP_TIMEOUT;
     let (out, err) = match rx.recv_timeout(HELP_TIMEOUT) {
         Ok(pair) => {
-            let _ = child.wait();
+            // Pipes closed, but the tool may run on: never past the deadline.
+            crate::complete::reap_by(&mut child, deadline);
             pair
         }
         Err(_) => {
-            let _ = child.kill();
+            crate::complete::kill_group(&mut child);
             let _ = child.wait();
             return None;
         }
