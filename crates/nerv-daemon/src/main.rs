@@ -258,7 +258,37 @@ struct Shared {
     schema_block: Arc<Option<String>>,
 }
 
+/// Kernel send buffer asked for on each client connection. A Unix stream
+/// socket on macOS starts with 8 KB, so a 70 KB completion reply (a
+/// 400-row `aws `) went out in ten writes, each waiting for the shell to
+/// drain the last one and the runtime to wake the task again — about
+/// 0.3 ms a round (scripts/bench-socket.zsh). With room for the reply it
+/// is one write.
+const REPLY_SEND_BUFFER: libc::c_int = 256 * 1024;
+
+/// Ask for [`REPLY_SEND_BUFFER`] on a client connection. Best effort: a
+/// refusal keeps the default, which is only slower.
+fn widen_send_buffer(stream: &tokio::net::UnixStream) {
+    use std::os::fd::AsRawFd;
+    let size = REPLY_SEND_BUFFER;
+    // SAFETY: the fd is a live socket owned by `stream` for the whole
+    // call, and the option value points at a c_int of the length given.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const size).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        debug!(err = %std::io::Error::last_os_error(), "SO_SNDBUF left at default");
+    }
+}
+
 async fn handle_connection(stream: tokio::net::UnixStream, shared: Shared) {
+    widen_send_buffer(&stream);
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     loop {
@@ -1526,6 +1556,32 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client connection gets room for a whole large reply.
+    #[tokio::test]
+    async fn client_connection_send_buffer_is_widened() {
+        use std::os::fd::AsRawFd;
+        let (a, _b) = tokio::net::UnixStream::pair().expect("pair");
+        let read = |s: &tokio::net::UnixStream| {
+            let mut v: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: live fd; v and len are valid for writes of their size.
+            let rc = unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw mut v).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            v
+        };
+        assert!(read(&a) < REPLY_SEND_BUFFER, "default already this large");
+        widen_send_buffer(&a);
+        assert!(read(&a) >= REPLY_SEND_BUFFER, "got {}", read(&a));
+    }
 
     /// HOME is process-global; reload tests point it at a tempdir under
     /// this lock (mirrors the engine paths-tests pattern).
