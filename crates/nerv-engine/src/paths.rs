@@ -31,6 +31,19 @@ pub const INIT_CACHE_NAME: &str = "init.zsh";
 pub const AUTOSUGGEST_SEEN_NAME: &str = "autosuggest-seen";
 pub const DERIVED_SUBDIR: &str = "derived";
 
+/// `~/Library/Application Support/nerv/` — PTY mode's data dir
+/// (`nerv-util` `fig_data_dir`): `settings.json`, `data.sqlite3`, the
+/// legacy `history` file.
+pub const DATA_SUBDIR: &str = "Library/Application Support/nerv";
+/// The one file in [`DATA_SUBDIR`] that is configuration, kept by
+/// `nerv uninstall --keep-config`.
+pub const SETTINGS_NAME: &str = "settings.json";
+/// PTY session sockets under the runtime dir (`nerv-util` `sockets_dir`).
+pub const RUNTIME_SOCKETS_NAME: &str = "nervrun";
+/// PTY logs under the runtime dir (`nerv-util` `logs_dir`), written by
+/// releases before PTY logs moved to [`LOG_SUBDIR`].
+pub const RUNTIME_LOGS_NAME: &str = "nervlog";
+
 /// Whether `name` is an executable file in one of `dirs`.
 ///
 /// The spec-miss filter asks this of a name the daemon completed empty
@@ -221,8 +234,12 @@ pub fn is_command_stem(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
 }
 
+/// `$HOME` when it is an absolute path. An empty or relative HOME would
+/// resolve every nerv path — and uninstall's deletes — against the cwd.
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
 }
 
 pub fn cache_dir() -> Option<PathBuf> {
@@ -235,6 +252,153 @@ pub fn log_dir() -> Option<PathBuf> {
 
 pub fn config_dir() -> Option<PathBuf> {
     home().map(|h| h.join(CONFIG_SUBDIR))
+}
+
+/// `~/Library/Application Support/nerv/` ([`DATA_SUBDIR`]).
+pub fn data_dir() -> Option<PathBuf> {
+    home().map(|h| h.join(DATA_SUBDIR))
+}
+
+/// The per-user runtime dir PTY mode keeps sockets and logs under, found
+/// the way `nerv-util` `runtime_dir` finds it (this crate does not
+/// depend on it; a nerv-pty test pins the two equal): `$XDG_RUNTIME_DIR`
+/// off macOS, then `$TMPDIR`, then the per-user temp dir (macOS
+/// `confstr`, elsewhere `std::env::temp_dir`).
+pub fn runtime_dir() -> Option<PathBuf> {
+    #[cfg(not(target_os = "macos"))]
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+    {
+        return Some(dir);
+    }
+    if let Some(dir) = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+    {
+        return Some(dir);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        darwin_user_temp_dir()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(std::env::temp_dir())
+    }
+}
+
+/// `confstr(_CS_DARWIN_USER_TEMP_DIR)` — the per-user temp dir launchd
+/// hands out as `$TMPDIR`.
+#[cfg(target_os = "macos")]
+fn darwin_user_temp_dir() -> Option<PathBuf> {
+    // SAFETY: the first call only asks for the length; the second writes
+    // at most `buf.len()` bytes into `buf`.
+    let len = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let written = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if written == 0 || written > buf.len() {
+        return None;
+    }
+    let text = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
+    Some(PathBuf::from(text.to_str().ok()?))
+}
+
+/// `<runtime dir>/nervrun` ([`RUNTIME_SOCKETS_NAME`]).
+pub fn runtime_sockets_dir() -> Option<PathBuf> {
+    runtime_dir().map(|d| d.join(RUNTIME_SOCKETS_NAME))
+}
+
+/// `<runtime dir>/nervlog` ([`RUNTIME_LOGS_NAME`]).
+pub fn runtime_logs_dir() -> Option<PathBuf> {
+    runtime_dir().map(|d| d.join(RUNTIME_LOGS_NAME))
+}
+
+/// Launchd label `brew services` gives the formula's service; its plist
+/// sits in `~/Library/LaunchAgents` while the service is enabled.
+pub const BREW_SERVICE_LABEL: &str = "homebrew.mxcl.nerv";
+
+/// The Homebrew prefix nerv was installed under: `HOMEBREW_PREFIX` when it
+/// is absolute, else the directory above `Cellar` in the resolved binary
+/// path. `None` when nerv is not a brew install.
+pub fn brew_prefix() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("HOMEBREW_PREFIX").map(PathBuf::from) {
+        if p.is_absolute() {
+            return Some(p);
+        }
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    brew_prefix_of(&exe)
+}
+
+/// The directory above the nearest `Cellar` ancestor of `exe`.
+pub fn brew_prefix_of(exe: &std::path::Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .find(|dir| dir.file_name() == Some(std::ffi::OsStr::new("Cellar")))
+        .and_then(|cellar| cellar.parent())
+        .map(std::path::Path::to_path_buf)
+}
+
+/// `var/log/nerv` under the brew prefix — the formula's `service` block
+/// sends nervd's output there.
+pub fn brew_log_dir() -> Option<PathBuf> {
+    brew_prefix().map(|p| p.join("var/log/nerv"))
+}
+
+/// The LaunchAgent plist `brew services start nerv` writes.
+pub fn brew_service_plist() -> Option<PathBuf> {
+    home().map(|h| {
+        h.join("Library/LaunchAgents")
+            .join(format!("{BREW_SERVICE_LABEL}.plist"))
+    })
+}
+
+/// What `--keep-config` keeps of an [`UninstallTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepConfig {
+    /// Nothing: removed either way.
+    Nothing,
+    /// The whole directory.
+    Whole,
+    /// These files at its top level; the rest goes.
+    Files(&'static [&'static str]),
+}
+
+/// One directory `nerv uninstall` removes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninstallTarget {
+    /// The step name `nerv uninstall` prints.
+    pub label: &'static str,
+    pub path: PathBuf,
+    pub keep: KeepConfig,
+}
+
+/// Every directory nerv writes, in the order `nerv uninstall` removes
+/// them (uninstall-spec §2, §11). The one list of where nerv's files go:
+/// a new writer outside these directories adds its row here, and the
+/// uninstall test creates it.
+pub fn uninstall_targets() -> Vec<UninstallTarget> {
+    let rows: [(&'static str, Option<PathBuf>, KeepConfig); 7] = [
+        ("cache", cache_dir(), KeepConfig::Nothing),
+        ("logs", log_dir(), KeepConfig::Nothing),
+        ("config", config_dir(), KeepConfig::Whole),
+        ("data", data_dir(), KeepConfig::Files(&[SETTINGS_NAME])),
+        ("pty sockets", runtime_sockets_dir(), KeepConfig::Nothing),
+        ("pty logs", runtime_logs_dir(), KeepConfig::Nothing),
+        ("brew logs", brew_log_dir(), KeepConfig::Nothing),
+    ];
+    rows.into_iter()
+        .filter_map(|(label, path, keep)| path.map(|path| UninstallTarget { label, path, keep }))
+        .collect()
 }
 
 pub fn socket_path() -> Option<PathBuf> {
@@ -1049,5 +1213,19 @@ mod tests {
         // `mytool`; only the exact spelling counts.
         assert!(!on_path_in(&dirs, "MyTool"), "case must match exactly");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brew_prefix_is_the_dir_above_cellar() {
+        use std::path::Path;
+        assert_eq!(
+            brew_prefix_of(Path::new("/opt/homebrew/Cellar/nerv/0.1.0/bin/nerv")),
+            Some(PathBuf::from("/opt/homebrew"))
+        );
+        assert_eq!(
+            brew_prefix_of(Path::new("/Users/me/.cargo/bin/nerv")),
+            None,
+            "a non-brew install has no prefix"
+        );
     }
 }

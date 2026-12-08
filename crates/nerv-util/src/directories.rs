@@ -209,7 +209,13 @@ pub fn runtime_dir() -> Result<PathBuf> {
     cfg_if::cfg_if! {
         if #[cfg(unix)] {
             let mut dir = dirs::runtime_dir();
-            dir = dir.or_else(|| std::env::var_os("TMPDIR").map(PathBuf::from));
+            // A relative TMPDIR would put sockets under the cwd; nerv-engine
+            // `paths::runtime_dir` skips it the same way.
+            dir = dir.or_else(|| {
+                std::env::var_os("TMPDIR")
+                    .map(PathBuf::from)
+                    .filter(|d| d.is_absolute())
+            });
 
             cfg_if::cfg_if! {
                 if #[cfg(target_os = "macos")] {

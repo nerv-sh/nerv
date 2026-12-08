@@ -1686,58 +1686,34 @@ fn upgrade_tier<'a>(current: char, gens: impl IntoIterator<Item = &'a Generator>
 
 fn cmd_uninstall(keep_config: bool, quiet: bool) -> anyhow::Result<()> {
     use anyhow::Context;
-    use std::fs;
     use std::path::PathBuf;
 
     let mut log = UninstallLog::new(quiet);
+
+    // Step 0: a `brew services` LaunchAgent keeps nervd alive (KeepAlive),
+    // so it goes before the daemon is stopped or launchd restarts it.
+    stop_brew_service(&mut log);
 
     // Step 1-2: stop daemon (best-effort, idempotent)
     let stopped = stop_daemon_for_uninstall(&mut log);
     let _ = stopped;
 
     // Step 3: shell-hook removal (atomic, with timestamped backup)
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // An empty or relative HOME would point the rc edits at the cwd.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute());
     let backup_path = match &home {
         Some(h) => strip_shell_hooks(h, &mut log)?,
         None => {
-            log.warn("shell hook", "HOME unset");
+            log.warn("shell hook", "HOME unset or not absolute");
             None
         }
     };
 
-    // Step 4: cache dir
-    if let Some(dir) = paths::cache_dir() {
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => log.ok("cache", format!("removed {}", dir.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                log.ok("cache", "already absent".into());
-            }
-            Err(e) => log.warn("cache", &format!("{e}")),
-        }
-    }
-
-    // Step 5: log dir
-    if let Some(dir) = paths::log_dir() {
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => log.ok("logs", format!("removed {}", dir.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                log.ok("logs", "already absent".into());
-            }
-            Err(e) => log.warn("logs", &format!("{e}")),
-        }
-    }
-
-    // Step 6: config dir
-    if keep_config {
-        log.ok("config", "preserved (--keep-config)".into());
-    } else if let Some(dir) = paths::config_dir() {
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => log.ok("config", format!("removed {}", dir.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                log.ok("config", "already absent".into());
-            }
-            Err(e) => log.warn("config", &format!("{e}")),
-        }
+    // Steps 4-7: every directory nerv writes (`paths::uninstall_targets`)
+    for target in paths::uninstall_targets() {
+        remove_uninstall_target(&target, keep_config, &mut log);
     }
 
     // Step 8: summary
@@ -1747,6 +1723,125 @@ fn cmd_uninstall(keep_config: bool, quiet: bool) -> anyhow::Result<()> {
     }
     let _ = home; // hush unused on no-HOME branch
     Ok::<(), anyhow::Error>(()).context("uninstall")
+}
+
+/// Unload the `brew services` LaunchAgent and delete its plist. Absent
+/// plist means the service was never enabled: launchctl is not called.
+/// `launchctl` comes from PATH, not `/bin`, so tests can stub it.
+fn stop_brew_service(log: &mut UninstallLog) {
+    let Some(plist) = paths::brew_service_plist() else {
+        return;
+    };
+    if std::fs::symlink_metadata(&plist).is_err() {
+        return;
+    }
+    let label = "brew service";
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let failure = match std::process::Command::new("launchctl")
+        .arg("bootout")
+        .arg(&domain)
+        .arg(&plist)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(s) if s.success() => None,
+        Ok(s) => Some(format!("launchctl bootout {domain} exited {s}")),
+        Err(e) => Some(format!("launchctl: {e}")),
+    };
+    // A failed bootout may leave the service loaded; the plist stays so
+    // `brew services stop nerv` can still find and unload it.
+    if let Some(why) = failure {
+        log.warn(
+            label,
+            &format!("{why}; plist kept, run: brew services stop nerv"),
+        );
+        return;
+    }
+    log.ok(label, format!("{} unloaded", paths::BREW_SERVICE_LABEL));
+    match std::fs::remove_file(&plist) {
+        Ok(()) => log.ok(label, format!("removed {}", plist.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log.warn(label, &format!("{}: {e}", plist.display())),
+    }
+}
+
+/// Remove one [`paths::UninstallTarget`], keeping what `--keep-config`
+/// asks for: the whole directory, or only the named files in it.
+fn remove_uninstall_target(
+    target: &paths::UninstallTarget,
+    keep_config: bool,
+    log: &mut UninstallLog,
+) {
+    use paths::KeepConfig;
+    use std::io::ErrorKind;
+    let (label, dir) = (target.label, &target.path);
+    let keep: &[&str] = match (keep_config, target.keep) {
+        (true, KeepConfig::Whole) => {
+            log.ok(label, "preserved (--keep-config)".into());
+            return;
+        }
+        (true, KeepConfig::Files(names)) => names,
+        _ => &[],
+    };
+    if keep.is_empty() {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => log.ok(label, format!("removed {}", dir.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => log.ok(label, "already absent".into()),
+            Err(e) => log.warn(label, &format!("{}: {e}", dir.display())),
+        }
+        return;
+    }
+    // read_dir follows a symlinked dir, and the loop below would empty the
+    // link's target. Keep the link as `KeepConfig::Whole` keeps config: the
+    // kept files stay where nerv reads them, and the target is not touched.
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        log.ok(
+            label,
+            format!("symlink {} preserved (--keep-config)", dir.display()),
+        );
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            log.ok(label, "already absent".into());
+            return;
+        }
+        Err(e) => {
+            log.warn(label, &format!("{}: {e}", dir.display()));
+            return;
+        }
+    };
+    let mut failed = false;
+    for entry in entries.flatten() {
+        if keep.iter().any(|k| entry.file_name() == *k) {
+            continue;
+        }
+        let path = entry.path();
+        // A symlinked directory is removed as the link, never followed.
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let removed = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(e) = removed {
+            failed = true;
+            log.warn(label, &format!("{}: {e}", path.display()));
+        }
+    }
+    if !failed {
+        log.ok(
+            label,
+            format!(
+                "removed {} except {} (--keep-config)",
+                dir.display(),
+                keep.join(", ")
+            ),
+        );
+    }
 }
 
 /// Stop the daemon as part of uninstall — SIGTERM with timeout, then
