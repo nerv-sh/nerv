@@ -86,7 +86,11 @@ pub fn from_rows(buffer: &str, items: &[Suggestion]) -> Option<Correction> {
         return None;
     }
     let word: String = chars[start..end].iter().collect();
-    if word == row.insertion || is_shell_word(&word) {
+    // `apply_bytes` writes the replacement to the shell's stdin.
+    if word == row.insertion
+        || is_shell_word(&word)
+        || !nerv_engine::wire::is_safe_insertion(&row.insertion)
+    {
         return None;
     }
     Some(Correction {
@@ -270,6 +274,14 @@ mod tests {
             replace: span.map(|(start, end)| ReplaceSpan { start, end }),
             ..Default::default()
         }
+    }
+
+    /// Slice 02 (security A, item 11): a correction is written to the
+    /// shell's stdin, so one holding a control char is not offered.
+    #[test]
+    fn unsafe_insert_correction_is_refused() {
+        assert!(from_rows("dokcer ps", &[row("do\x1b]0;x\x07cker", Some((0, 6)))]).is_none());
+        assert!(from_rows("dokcer ps", &[row("docker\nid", Some((0, 6)))]).is_none());
     }
 
     #[test]

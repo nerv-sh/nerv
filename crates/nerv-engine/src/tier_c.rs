@@ -15,7 +15,9 @@
 //!  - Fig runtime shims: the sandbox is primed with the TS async helpers
 //!    (`__awaiter`/`__generator`), a real `executeShellCommand` /
 //!    `executeCommand` host binding (spawns the spec-defined command in
-//!    the client cwd — same trust boundary as a Tier B `script`), and
+//!    the client cwd — same trust boundary as a Tier B `script`, except
+//!    that a user token holding shell syntax interpolated into the
+//!    command is refused: [`interpolates_shell_syntax`]), and
 //!    the live `tokens` array via `globalThis.__nerv_tokens`. Closures
 //!    that reach for anything else (`process`, `fetch`, filesystem) throw
 //!    and we treat that as a soft failure (no candidates).
@@ -156,8 +158,14 @@ fn run_in_sandbox(
     // Real shell host binding: closures that `await executeShellCommand(…)`
     // spawn the spec-defined command in the client cwd (200ms/drain cap).
     let exec_cwd: Option<PathBuf> = cwd.map(Path::to_path_buf);
+    let exec_tokens = tokens.to_vec();
     sandbox
-        .set_shell_exec(move |cmd| run_shell(&cmd, exec_cwd.as_deref()))
+        .set_shell_exec(move |cmd| {
+            if interpolates_shell_syntax(&cmd, &exec_tokens) {
+                return String::new();
+            }
+            run_shell(&cmd, exec_cwd.as_deref())
+        })
         .map_err(|e| format!("exec-bind: {e}"))?;
     let bind = format!(
         "globalThis.__nerv_tokens = {};\n",
@@ -183,6 +191,33 @@ pub fn execute_debug(
     run_in_sandbox(source, tokens, cwd, budget)
 }
 
+/// Characters that make `sh -c` do more than run one command with its
+/// arguments: separators, pipes, substitution, redirection, quoting,
+/// escapes, globs, braces and comments. Line breaks and other controls
+/// are caught by `is_control`.
+const SHELL_SYNTAX: &[char] = &[
+    ';', '&', '|', '`', '$', '<', '>', '(', ')', '\\', '\'', '"', '*', '?', '[', ']', '{', '}', '#',
+];
+
+/// Whether `cmd` may carry shell syntax the user typed. Vendor closures
+/// build their command by string interpolation (`aws ecs list-tasks
+/// --cluster ${param}`), often from a piece of the token (aws s3 cuts it
+/// at the last `/`), so such syntax would run as shell code at completion
+/// time, before the user pressed Enter — even from a pasted line.
+///
+/// Fail-closed: when a token holds a shell-syntax char and the command
+/// holds that same char anywhere, the call is refused — whether the
+/// closure pasted the whole token, a slice of it, or the spec's own text
+/// happens to use the char. The call then answers empty, a soft failure
+/// the closure already handles. Commands built from plain tokens run.
+fn interpolates_shell_syntax(cmd: &str, tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        t.chars()
+            .filter(|&c| SHELL_SYNTAX.contains(&c) || c.is_control())
+            .any(|c| cmd.contains(c))
+    })
+}
+
 type ShellCacheKey = (String, Option<PathBuf>);
 type ShellCacheMap = std::collections::HashMap<ShellCacheKey, (std::time::Instant, String)>;
 
@@ -200,7 +235,9 @@ const SHELL_CACHE_MAX: usize = 64;
 /// Spawn `sh -c <cmd>` in `cwd` and return its stdout (empty on failure
 /// or timeout), memoised for [`SHELL_CACHE_TTL`]. The command text
 /// originates from the vendored spec closure — the same trust boundary
-/// as a Tier B `script` generator.
+/// as a Tier B `script` generator — but closures interpolate the user's
+/// tokens into it, so the binding checks [`interpolates_shell_syntax`]
+/// before calling this.
 fn run_shell(cmd: &str, cwd: Option<&Path>) -> String {
     let key: ShellCacheKey = (cmd.to_string(), cwd.map(Path::to_path_buf));
     if let Ok(cache) = SHELL_CACHE.lock() {
@@ -402,6 +439,60 @@ mod tests {
         assert!(out_a.trim_end().ends_with("/a"), "{out_a:?}");
         assert!(out_b.trim_end().ends_with("/b"), "{out_b:?}");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Slice 03 (security A, item 2): vendor closures interpolate the
+    /// user's token into `executeShellCommand` (`aws ecs list-tasks
+    /// --cluster ${param}`). A token holding shell syntax must not run as
+    /// shell code at completion time — the call answers empty instead.
+    #[test]
+    fn tier_c_token_guard_refuses_interpolated_shell_syntax() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("pwn");
+        let src = r#"(async () => { const t = globalThis.__nerv_tokens; const o = await executeShellCommand("echo " + t[1]); return [o.trim() || "empty"]; })()"#;
+        for evil in [
+            format!("x;touch '{}'", marker.display()),
+            format!("x$(touch '{}')", marker.display()),
+            format!("x|touch '{}'", marker.display()),
+        ] {
+            let tokens = vec!["tool".to_string(), evil.clone()];
+            assert_eq!(
+                execute_custom_source(src, &tokens, None),
+                Some(vec!["empty".to_string()]),
+                "{evil}"
+            );
+            assert!(!marker.exists(), "the token ran as shell code: {evil}");
+        }
+    }
+
+    /// aws s3 cuts the token at its last `/` before interpolating it, so
+    /// the whole token never appears in the command — the guard must
+    /// still refuse.
+    #[test]
+    fn tier_c_token_guard_refuses_a_slice_of_the_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("pwn");
+        let src = r#"(async () => { const t = globalThis.__nerv_tokens; const last = t[t.length - 1]; const o = await executeShellCommand("echo " + last.slice(0, last.lastIndexOf("/") + 1)); return [o.trim() || "empty"]; })()"#;
+        let evil = format!("s3://b/x;touch '{}';/a", marker.display());
+        let tokens = vec!["aws".to_string(), evil];
+        assert_eq!(
+            execute_custom_source(src, &tokens, None),
+            Some(vec!["empty".to_string()])
+        );
+        assert!(!marker.exists(), "a slice of the token ran as shell code");
+    }
+
+    /// A token without shell syntax still reaches the command.
+    #[test]
+    fn tier_c_token_guard_keeps_plain_tokens() {
+        let src = r#"(async () => { const t = globalThis.__nerv_tokens; const o = await executeShellCommand("echo " + t[1]); return [o.trim()]; })()"#;
+        for plain in ["s3://bucket/dir/", "--flag=value", "my-cluster_1"] {
+            let tokens = vec!["tool".to_string(), plain.to_string()];
+            assert_eq!(
+                execute_custom_source(src, &tokens, None),
+                Some(vec![plain.to_string()])
+            );
+        }
     }
 
     #[test]

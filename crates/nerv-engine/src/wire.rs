@@ -32,14 +32,117 @@ use crate::{Request, Response, Suggestion};
 /// Field separator of a text request.
 pub const US: char = '\x1f';
 
-/// Collapse tab/newline/CR to a space. The row format is tab-separated
-/// with one suggestion per line, so a stray tab or newline in ANY field
-/// (a generator that echoes `git remote -v`'s `origin\t<url>`, a spec
-/// with a multi-line description, …) shifts every field after it and
-/// tears the popup box. Sanitising every field at the wire boundary makes
-/// the format robust no matter what a generator returns.
+/// Collapse tab/newline/CR to a space and show every other unsafe char
+/// as `?` ([`display_text`]). The row format is tab-separated with one
+/// suggestion per line, so a stray tab or newline in ANY field (a
+/// generator that echoes `git remote -v`'s `origin\t<url>`, a spec with
+/// a multi-line description, …) shifts every field after it and tears the
+/// popup box; a unit separator would forge the `\x1fend` / `\x1fghost`
+/// lines, and an escape would reach the terminal when the widget prints
+/// the row. Sanitising every field at the wire boundary makes the format
+/// robust no matter what a generator returns.
 pub fn wire_field(s: &str) -> String {
-    s.replace(['\t', '\n', '\r'], " ")
+    display_text(s)
+}
+
+/// Whether `c` must never reach the widget, a terminal or the shell's
+/// stdin as itself: a control character — C0 (ESC, BEL, NUL, the unit
+/// separator the socket frames with), DEL, or C1 (the one-byte CSI
+/// `U+009B`) — a line or paragraph separator, or a bidi control that
+/// reorders what the user sees (`evil\u{202e}txt.exe`). Text holding one
+/// is never inserted ([`is_safe_insertion`]).
+pub fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Whether `c` is invisible and only makes two names look alike (`main`
+/// and `main\u{200b}`): the zero-width space, other scripts' format
+/// chars, fillers, tags and the variation selectors that shape nothing a
+/// terminal draws. Shown as `?` ([`display_text`]) but
+/// still inserted — the name with it is the real name. ZWNJ, ZWJ and
+/// VS15/VS16 are not here: emoji and Persian or Indic names need them.
+pub fn is_disguising_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0d}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+/// Text from outside — file names, spec fields, generator output,
+/// history — made safe to show: tab, newline and CR become a space (the
+/// row format), every other [`is_unsafe_char`] or [`is_disguising_char`]
+/// becomes `?`, as `ls`
+/// shows an unprintable name. Removing them instead would make two names
+/// look alike.
+pub fn display_text(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\t' | '\n' | '\r' => ' ',
+            c if is_unsafe_char(c) || is_disguising_char(c) => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// A field the widget inserts as-is — a row's insertion, the ghost line:
+/// only the row-format chars become a space and an [`is_unsafe_char`]
+/// becomes `?` (a reply that went through [`sanitize_suggestions`] has
+/// none). An [`is_disguising_char`] stays: it is part of the real name,
+/// and `?` in its place would insert another one.
+pub fn insertion_field(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\t' | '\n' | '\r' => ' ',
+            c if is_unsafe_char(c) => '?',
+            c => c,
+        })
+        .collect()
+}
+
+/// Whether `s` may be put on a command line — inserted by the widget or
+/// written to the shell's stdin by PTY mode. Text holding an
+/// [`is_unsafe_char`] may not: a newline runs what follows it, an escape
+/// drives the terminal, and a substituted spelling names another file.
+pub fn is_safe_insertion(s: &str) -> bool {
+    !s.chars().any(is_unsafe_char)
+}
+
+/// A reply's rows made safe for every client: a row whose insertion is
+/// not [`is_safe_insertion`] is dropped, and the rest show their display,
+/// description and icon through [`display_text`]. The daemon applies it
+/// once, where both the JSON reply (PTY mode) and the text rows (the zsh
+/// widget) are built.
+pub fn sanitize_suggestions(items: Vec<Suggestion>) -> Vec<Suggestion> {
+    items
+        .into_iter()
+        .filter(|s| is_safe_insertion(&s.insertion))
+        .map(|mut s| {
+            s.display = display_text(&s.display);
+            s.description = s.description.map(|d| display_text(&d));
+            s.icon = s.icon.map(|i| display_text(&i));
+            s
+        })
+        .collect()
 }
 
 /// The popup footer shows a single clamped line, so shipping a full
@@ -67,7 +170,7 @@ pub fn wire_desc(desc: &str) -> String {
 /// row rewrites (a corrected command word) — and empty for the usual
 /// "replace the token under the cursor".
 pub fn wire_line(s: &Suggestion) -> String {
-    let insertion = wire_field(&s.insertion);
+    let insertion = insertion_field(&s.insertion);
     let display = wire_field(&s.display);
     let desc = wire_desc(s.description.as_deref().unwrap_or(""));
     let icon = wire_field(s.icon.as_deref().unwrap_or(""));
@@ -83,7 +186,7 @@ pub fn wire_line(s: &Suggestion) -> String {
 /// `NERV_TYPED`, or talks over the socket). The unit separator never
 /// starts a real row. An empty command means "the history has no match".
 pub fn ghost_line(ghost: &str) -> String {
-    format!("\x1fghost\t{}", wire_field(ghost))
+    format!("\x1fghost\t{}", insertion_field(ghost))
 }
 
 /// The `_complete` exit code for a reply that printed its rows.
@@ -134,6 +237,9 @@ pub fn complete_output(resp: Response, compsys: bool, ghost: bool) -> CompleteOu
         if let Response::Suggestions { ghost: Some(g), .. }
         | Response::Empty { ghost: Some(g), .. } = &resp
         {
+            // An older daemon did not judge its ghost: one holding a
+            // control char is "no match", not a substituted line.
+            let g = if is_safe_insertion(g) { g.as_str() } else { "" };
             out.lines.push(ghost_line(g));
         }
     }
@@ -144,7 +250,11 @@ pub fn complete_output(resp: Response, compsys: bool, ghost: bool) -> CompleteOu
             unspecced,
             ..
         } => {
-            out.lines.extend(items.iter().map(wire_line));
+            // The daemon sanitises its reply, but this also renders one
+            // from a daemon that predates that: drop unsafe insertions
+            // here too rather than insert their `?` spelling.
+            out.lines
+                .extend(sanitize_suggestions(items).iter().map(wire_line));
             complete_exit_code(token_complete, unspecced, compsys)
         }
         Response::Empty {
@@ -573,5 +683,98 @@ mod tests {
         };
         assert_eq!(derived(true), 5);
         assert_eq!(derived(false), EXIT_SPEC_LOADING);
+    }
+
+    /// Slice 01 (security A, items 8–10): a text field never carries a
+    /// terminal control, a bidi override or the unit separator to the
+    /// widget — each becomes `?`, as `ls` shows them. Tab, newline and
+    /// CR still collapse to a space.
+    #[test]
+    fn sanitize_wire_field_neutralizes_controls() {
+        assert_eq!(
+            wire_field("a\x1b]0;pwn\x07b\x1fend\u{9b}c\u{202e}d\0e\x7f"),
+            "a?]0;pwn?b?end?c?d?e?"
+        );
+        assert_eq!(wire_field("a\tb\nc\rd"), "a b c d");
+        // A forged end line cannot start a row.
+        let row = wire_line(&Suggestion {
+            insertion: "\x1fend".into(),
+            display: "\x1fghost".into(),
+            ..Suggestion::default()
+        });
+        assert!(!row.contains('\x1f'), "{row:?}");
+    }
+
+    /// Invisible format and separator chars show as `?` too, so two
+    /// names never look alike.
+    #[test]
+    fn sanitize_wire_field_neutralizes_invisible_chars() {
+        assert_eq!(
+            wire_field("main\u{200b}|\u{feff}a\u{2028}b\u{ad}c\u{e0041}d\u{3164}e"),
+            "main?|?a?b?c?d?e"
+        );
+    }
+
+    /// A reply from a daemon that predates the boundary is still
+    /// rendered safe: its unsafe rows dropped, its unsafe ghost no match.
+    #[test]
+    fn sanitize_complete_output_judges_an_old_reply() {
+        let row = |s: &str| Suggestion {
+            insertion: s.into(),
+            display: s.into(),
+            ..Suggestion::default()
+        };
+        let out = complete_output(
+            Response::Suggestions {
+                items: vec![row("safe"), row("w\nid")],
+                token_complete: false,
+                unspecced: false,
+                ghost: Some("echo \x1b]0;x\x07".into()),
+            },
+            false,
+            true,
+        );
+        assert_eq!(out.lines, ["\x1fghost\t", "safe\tsafe\t\t\t"]);
+    }
+
+    /// Names that need a joiner or a variation selector are real names:
+    /// shown as they are and still inserted. A disguising char is shown
+    /// as `?` but the name with it is still inserted.
+    #[test]
+    fn sanitize_keeps_names_that_need_joiners() {
+        for name in [
+            "\u{2764}\u{fe0f}x.md",
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+            "\u{1f468}\u{200d}\u{1f4bb}",
+        ] {
+            assert_eq!(wire_field(name), name);
+            assert!(is_safe_insertion(name), "{name:?}");
+        }
+        assert!(is_safe_insertion("main\u{200b}"));
+        assert!(!is_safe_insertion("evil\u{202e}txt.exe"));
+        let kept = sanitize_suggestions(vec![Suggestion {
+            insertion: "main\u{200b}".into(),
+            display: "main\u{200b}".into(),
+            ..Suggestion::default()
+        }]);
+        assert_eq!(kept.len(), 1, "the real name is still offered");
+        assert_eq!(kept[0].display, "main?");
+        // The widget inserts the real name; only the shown label is `?`.
+        assert_eq!(wire_line(&kept[0]), "main\u{200b}\tmain?\t\t\t");
+        assert_eq!(ghost_line("echo a\u{200b}"), "\x1fghost\techo a\u{200b}");
+    }
+
+    /// Ordinary text passes untouched: Hangul, emoji icons, punctuation.
+    #[test]
+    fn sanitize_wire_field_keeps_ordinary_text() {
+        for s in [
+            "한글 파일.txt",
+            "📁",
+            "--flag=value",
+            "s3://bucket/dir/",
+            "→ /usr/bin",
+        ] {
+            assert_eq!(wire_field(s), s);
+        }
     }
 }

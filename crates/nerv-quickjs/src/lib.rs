@@ -202,6 +202,9 @@ impl Sandbox {
 ///
 /// - `executeShellCommand` — **polymorphic**: a string yields stdout
 ///   (legacy), an object `{command, args}` yields `{stdout, …}` (current).
+///   The object form is argv in Fig, so each word is single-quoted before
+///   the line reaches `sh -c`: an argument cut from the user's token
+///   (`s3://b/x;cmd;/`) stays one argument instead of running.
 /// - `executeCommand` — always the record shape.
 /// - `console` — a no-op sink (closures log freely; we don't care).
 /// - `process` — `{ env, platform }` seeded from the daemon's real
@@ -213,8 +216,12 @@ fn host_shim() -> String {
 globalThis.console = {{ log: function () {{}}, error: function () {{}}, warn: function () {{}}, info: function () {{}}, debug: function () {{}} }};
 globalThis.process = {{ env: {env_json}, platform: "darwin" }};
 globalThis.environmentVariables = globalThis.process.env;
+globalThis.__figQuote = function (arg) {{
+  var s = String(arg);
+  return /^[A-Za-z0-9_@%+=:,.\/-]+$/.test(s) ? s : "'" + s.split("'").join("'\\''") + "'";
+}};
 globalThis.__figLine = function (input) {{
-  return typeof input === "string" ? input : [input.command].concat(input.args || []).join(" ");
+  return typeof input === "string" ? input : [input.command].concat(input.args || []).map(globalThis.__figQuote).join(" ");
 }};
 globalThis.executeShellCommand = function (input) {{
   var out = globalThis.__nerv_run(globalThis.__figLine(input));
@@ -546,6 +553,25 @@ mod tests {
                 Value::String("default".into()),
                 Value::String("lemon".into()),
             ])
+        );
+    }
+
+    /// The object form is argv: every word that is not plainly safe is
+    /// single-quoted before the line reaches `sh -c`.
+    #[test]
+    fn execute_command_shim_quotes_each_arg() {
+        let sb = Sandbox::new().unwrap();
+        sb.set_shell_exec(|cmd| cmd).unwrap();
+        let v = sb
+            .eval_resolved(
+                "(async () => { const r = await executeCommand({ command: 'aws', \
+                 args: ['s3', 'ls', 's3://b/x;touch p;/', \"it's\", '$(id)'] }); return r.stdout; })()",
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(
+            v,
+            Value::String("aws s3 ls 's3://b/x;touch p;/' 'it'\\''s' '$(id)'".into())
         );
     }
 
