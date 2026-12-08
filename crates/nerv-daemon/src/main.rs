@@ -35,6 +35,14 @@ async fn main() -> anyhow::Result<()> {
     let pid_path = std::env::var_os("NERV_PID")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| paths::pid_path().expect("HOME present (just checked)"));
+    // A daemon already answering at this path keeps it. Before anything
+    // else, so this one touches none of its files: taking the path over
+    // left that daemon listening on a socket file nobody could reach,
+    // with its PID file overwritten — `nerv stop` could not find it.
+    if socket_is_live(&sock_path) {
+        already_serving(&sock_path);
+        return Ok(());
+    }
     // env override → populated user cache → bundled set shipped next to
     // the binary (brew `share/nerv/specs` or tarball `specs/`) → user
     // path. A fresh `brew install` user completes against the bundle
@@ -142,7 +150,15 @@ async fn main() -> anyhow::Result<()> {
         "command history loaded"
     );
 
-    // Best-effort cleanup of any stale socket from a previous run.
+    // Again right before the remove: loading specs and history above
+    // takes long enough for a daemon started at the same moment (by hand
+    // or by launchd, neither of which takes `nerv start`'s lock) to bind
+    // in between. A socket file nobody answers on was left by a daemon
+    // that died without cleaning up.
+    if socket_is_live(&sock_path) {
+        already_serving(&sock_path);
+        return Ok(());
+    }
     let _ = tokio::fs::remove_file(&sock_path).await;
 
     info!(socket = %sock_path.display(), "nervd starting (M0 stub)");
@@ -161,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
     // find no listener, and spawn a rival daemon whose stale-socket
     // cleanup steals this one's listener.
     write_pid_file(&pid_path).await?;
+    let own_socket = file_identity(&sock_path);
 
     // Command names offered while the first token is still being typed.
     // Spec stems are listed lazily on the first completion; the PATH
@@ -238,9 +255,44 @@ async fn main() -> anyhow::Result<()> {
     misses.flush_now();
     frecency.flush_now();
 
-    let _ = tokio::fs::remove_file(&sock_path).await;
-    let _ = tokio::fs::remove_file(&pid_path).await;
+    // Only files that are still this daemon's: another daemon may have
+    // replaced either one at the same path while this one ran.
+    if own_socket.is_some() && file_identity(&sock_path) == own_socket {
+        let _ = tokio::fs::remove_file(&sock_path).await;
+    }
+    let pid_file = tokio::fs::read_to_string(&pid_path)
+        .await
+        .unwrap_or_default();
+    if pid_file.trim() == std::process::id().to_string() {
+        let _ = tokio::fs::remove_file(&pid_path).await;
+    }
     Ok(())
+}
+
+/// Whether a daemon answers on the socket at `path`.
+fn socket_is_live(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// Leave quietly when another daemon serves the path. Exit 0, not an
+/// error: `brew services` restarts nervd only after a failed exit
+/// (`keep_alive successful_exit: false`), so a launchd-started nervd
+/// that finds the shell's daemon running stops trying instead of
+/// failing every ten seconds.
+fn already_serving(path: &std::path::Path) {
+    eprintln!("nervd: another nervd is already serving {}", path.display());
+    info!(socket = %path.display(), "another nervd is already serving; exiting");
+}
+
+/// Device and inode of the file at `path` — what tells this daemon's
+/// socket file from another one created at the same path later. Sound
+/// on APFS, which does not hand a freed inode number to the next file;
+/// a file system that reuses them could make a new socket look like ours.
+fn file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
 }
 
 /// Daemon state every connection reads. Cloning is a handful of `Arc`

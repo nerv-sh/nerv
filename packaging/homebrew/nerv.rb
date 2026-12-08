@@ -39,7 +39,10 @@ class Nerv < Formula
 
   service do
     run [opt_bin/"nervd"]
-    keep_alive true
+    # Restart only after a crash. nervd exits 0 when another nervd
+    # (the one a shell started) already serves the socket, and after
+    # `nerv stop` — restarting then would fail every ten seconds.
+    keep_alive successful_exit: false
     log_path var/"log/nerv/nervd.log"
     error_log_path var/"log/nerv/nervd.log"
   end

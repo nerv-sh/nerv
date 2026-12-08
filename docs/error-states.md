@@ -39,6 +39,19 @@
 - ZLE widget 이 UDS (`~/Library/Caches/nerv/nervd.sock`) 에 connect 시도.
 - 실패 사유: 소켓 파일 부재 / `ECONNREFUSED` / `EACCES`.
 
+**소켓·PID 파일 소유** (소켓 파일 부재를 데몬끼리 만들지 않는다):
+
+- 그 경로에서 이미 응답하는 데몬이 있으면 새 `nervd` 는 어떤 파일도 건드리지 않고
+  `another nervd is already serving …` 을 stderr 에 남긴 뒤 exit 0 으로 물러난다. 기동 직후와
+  소켓 파일을 지우기 직전, 두 번 확인한다. `nerv start` 는 start lock 으로 이 경우에 닿지 않지만,
+  `nervd` 직접 실행과 `brew services` 는 lock 을 거치지 않는다. `brew services` 는
+  `keep_alive successful_exit: false` 라 비정상 종료 때만 재시작하므로, 이렇게 물러난 데몬을
+  10초마다 다시 띄우지 않는다.
+- 아무도 응답하지 않는 소켓 파일(죽은 데몬이 남긴 것)만 지우고 새로 bind 한다.
+- 종료 때는 bind 때와 inode 가 같은 소켓 파일과 자기 pid 가 적힌 PID 파일만 지운다. 경로만 보고
+  지우면, 업그레이드 뒤 남은 옛 데몬이 종료하면서 새 데몬의 소켓 파일을 지운다. 그러면 새 데몬은
+  살아 있는데 아무도 접속하지 못하고 `nerv stop` 도 그 데몬을 찾지 못한다(2026-12-08 실측).
+
 **사용자 화면** (입력 라인 *아래* 회색 1줄):
 
 ```
