@@ -593,6 +593,54 @@ def check_sock_read_split(e):
         srv.close()
 
 
+def check_sock_read_rejects(e):
+    # Three replies the reader must refuse, each fast: a daemon from before
+    # the text protocol (a lone JSON line, first byte of the stream) turns
+    # the socket path off; an end line whose code is not a number (the
+    # caller does arithmetic on it); a reply past __NERV_SOCK_MAX.
+    import socket, threading
+    path = os.path.join(e.home, "reject.sock")
+    marker = os.path.join(e.home, "INJECTED")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(4)
+    conns = []
+    replies = [
+        b'{"kind":"error","message":"unknown request"}\n',
+        ("row\t\t\t\t\n\x1fend\t1\th[$(touch " + marker + ")]\n").encode(),
+        b"x" * 5000 + b"\n",
+    ]
+
+    def serve():
+        for r in replies:
+            c, _ = srv.accept()
+            conns.append(c)
+            c.sendall(r)
+
+    threading.Thread(target=serve, daemon=True).start()
+    sh = e.shell()
+    try:
+        run(sh, "typeset -A h; t0=$EPOCHREALTIME;"
+                f" zsocket {path}; __NERV_SOCK_FD=$REPLY; __nerv_sock_read 1 2; r1=$?; ok1=$__NERV_SOCK_OK;"
+                f" __NERV_SOCK_OK=1; zsocket {path}; __NERV_SOCK_FD=$REPLY; __nerv_sock_read 1 2; r2=$?;"
+                " (( r2 == 0 )) && (( REPLY != 0 ));"
+                f" __NERV_SOCK_MAX=1000; zsocket {path}; __NERV_SOCK_FD=$REPLY; __nerv_sock_read 1 2; r3=$?;"
+                " printf 'rej=%s,%s,%s ok=%s fd=%s ms=%.0f\\n' $r1 $r2 $r3 $ok1 $__NERV_SOCK_FD"
+                " $(( (EPOCHREALTIME - t0) * 1000 ))")
+        got = [l.strip() for l in sh.screen.display if l.startswith("rej=")]
+        took = int(got[0].rsplit("ms=", 1)[1]) / 1000 if got else 99
+        ok = (got and got[0].startswith("rej=1,1,1 ok=0 fd=0 ") and took < 1.5
+              and not os.path.exists(marker))
+        if not ok:
+            log(f"  got={got} took={took:.2f} injected={os.path.exists(marker)}")
+        return ok
+    finally:
+        sh.close()
+        for c in conns:
+            c.close()
+        srv.close()
+
+
 def check_hung_socket_falls_back(e):
     # The widget's socket points at a daemon that accepts and never
     # answers: the keystroke waits out the read bound, then the fork path
@@ -852,6 +900,7 @@ SCENARIOS = [
     ("stderr-intact", check_stderr_survives_commands, {}),
     ("sock-read-stale", check_sock_read_skips_stale_replies, {}),
     ("sock-read-split", check_sock_read_split, {}),
+    ("sock-read-rejects", check_sock_read_rejects, {}),
     # No prediction: its 150 ms bound would consume the hung socket first.
     ("hung-socket-fallback", check_hung_socket_falls_back, {"extra_rc": "NERV_PREDICT=0\n"}),
     ("import", check_import,

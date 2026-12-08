@@ -1162,6 +1162,9 @@ typeset -ga __NERV_SOCK_LINES=()
 # blocks, so a block can carry the start of whatever the daemon sent
 # next; it waits here for the next read.
 typeset -g __NERV_SOCK_BUF=''
+# Most bytes one reply may take before the connection is dropped. A real
+# reply is under 100 KB (500 rows, descriptions capped at 200 characters).
+typeset -gi __NERV_SOCK_MAX=4194304
 zmodload zsh/net/socket 2>/dev/null \
   && zmodload -F zsh/system b:sysread 2>/dev/null \
   && __NERV_SOCK_OK=1
@@ -1196,7 +1199,8 @@ __nerv_sock_send() {
 
 # Read one reply into __NERV_SOCK_LINES, its exit code into REPLY. $1 is
 # the seq to wait for — the end line of a reply the widget already gave up
-# on is skipped with its rows. $2 bounds each read, in seconds. A JSON
+# on is skipped with its rows. $2 bounds the whole reply, in seconds, and
+# __NERV_SOCK_MAX its size. A non-numeric exit code drops the connection. A JSON
 # line means a daemon from before the text protocol: the socket path is
 # turned off for this shell.
 #
@@ -1214,7 +1218,10 @@ __nerv_sock_read() {
   local seq=$1 chunk scan=$__NERV_SOCK_BUF
   local endpfx=$'\x1f'end$'\t'
   local mark=$endpfx$seq$'\t'
-  local -i found=0 e s
+  local -i found=0 e s total=0
+  # The bound covers the whole reply, not each block: a peer that trickles
+  # bytes without an end line must not hold the keystroke for ever.
+  local -F deadline=$(( EPOCHREALTIME + $2 )) left
   # Blocks go in an array and are joined once: appending each one to a
   # string copies the whole string, so the cost grew with every block.
   local -a blocks=("$__NERV_SOCK_BUF")
@@ -1242,21 +1249,31 @@ __nerv_sock_read() {
         || e=${__NERV_SOCK_LINES[(i)${(b)mark}*]}
       (( e < ${#__NERV_SOCK_LINES} )) && break
       __NERV_SOCK_LINES=()
-    elif (( ! found )) && [[ ${blocks[1]} == '{"kind":'* || $scan == *$'\n''{"kind":'* ]]; then
+    elif (( ! found )) && [[ ${blocks[1]:-${blocks[2]}} == '{"kind":'* || $scan == *$'\n''{"kind":'* ]]; then
       # A JSON reply: only a daemon from before the text protocol sends
       # one to a text request. No completion row starts this way.
       __nerv_sock_close
       __NERV_SOCK_OK=0
       return 1
     fi
-    if ! sysread -t $2 -s 262144 -i $__NERV_SOCK_FD chunk; then
+    left=$(( deadline - EPOCHREALTIME ))
+    if (( left <= 0 || total > __NERV_SOCK_MAX )) \
+       || ! sysread -t $left -s 262144 -i $__NERV_SOCK_FD chunk; then
       __nerv_sock_close
       return 1
     fi
+    (( total += ${#chunk} ))
     scan=${scan[-24,-1]}$chunk
     blocks+=("$chunk")
   done
   REPLY=${__NERV_SOCK_LINES[e]#$mark}
+  # Callers do arithmetic on it: a code that is not a number (`a[$(cmd)]`
+  # would run cmd) ends the connection like garbage would.
+  if [[ $REPLY != <-> ]]; then
+    __NERV_SOCK_LINES=()
+    __nerv_sock_close
+    return 1
+  fi
   # What follows the end line waits for the next read; "${(@f)…}" keeps
   # empty fields, so joining it back gives the bytes as they came.
   __NERV_SOCK_BUF=${(pj:\n:)__NERV_SOCK_LINES[e+1,-1]}
