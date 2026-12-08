@@ -3271,13 +3271,16 @@ pub(crate) enum ArmTtl {
     FixedHits,
     /// Every outcome, hit or miss, keeps [`GENERATOR_CACHE_TTL`] — Tier C
     /// closures, whose misses are often a passing network failure that
-    /// should not hide the completion for a minute.
+    /// should not hide the completion for a minute. Only Tier C uses it,
+    /// so it exists only with the `quickjs` feature.
+    #[cfg(feature = "quickjs")]
     Fixed,
 }
 
 impl ArmTtl {
     fn ttl(self, hit: bool, elapsed: std::time::Duration) -> std::time::Duration {
         match self {
+            #[cfg(feature = "quickjs")]
             ArmTtl::Fixed => GENERATOR_CACHE_TTL,
             ArmTtl::FixedHits if hit => GENERATOR_CACHE_TTL,
             _ => GenEntry::ttl_for(elapsed),
