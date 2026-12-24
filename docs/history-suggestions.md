@@ -238,12 +238,29 @@ for example a branch no generator listed after `git checkout`, or a host typed a
 
 There are no history rows next to a command-word correction, which the widget
 recognises by its being the only row, or next to rows the source ranked itself
-(zoxide, command names). After `z`, a history word is a partial query
+(zoxide). After `z`, a history word is a partial query
 (`z nerv`) that zoxide's full-path rows never match; picking it would re-run
 zoxide's fuzzy jump. There are none for a command no spec
 covers either: that reply stays empty, so the spec-miss tally still counts it,
 and the widget asks zsh's own completion (spec-conversion-policy §6.4). When zsh
 supplies rows, they replace the reply.
+
+**The command word.** While the first word is typed, its candidates (accepted
+names, spec names, `PATH`, shell names) are ranked by the same table, counted
+over the first words of recorded commands as they were typed: `g` counts for
+`g`, not for the `git` it expands to. The source order only breaks ties. The
+history adds no names of its own there, since a line in it may name a tool that
+is gone. It does open one door: `PATH` names are offered from the second letter
+on, and one that ran before already from the first (`t` → `tig`).
+
+`scripts/eval-popup-rank.py` replays your own `history.tsv` and reports which
+row held the word that was really typed. On one real history (1,500 commands
+replayed after 13,500, without `--help`-derived specs):
+
+| After typing | Row 1, before → after | Rows 1–8, before → after | Not listed, before → after |
+|---|---|---|---|
+| 1 letter of the command | 38.5% → 85.4% | 39.4% → 90.3% | 57.4% → 9.5% |
+| 2 letters of the command | 87.9% → 87.9% | 88.4% → 88.5% | 11.5% → 11.5% |
 
 **Sequence floor.** As with the prediction, a sequence counts only once it has
 happened at least twice.
@@ -302,6 +319,36 @@ machine load (load average about 280), interleaved runs gave 45–163 ms
 before and 6.5–11 ms after. About 1.0 ms of the big reply is the daemon
 building it, and about 1.2 ms is `sysread` taking in 73 KB. Splitting
 400 rows takes about 1 ms more.
+
+**Only the head of a long list.** The popup shows eight rows, so a `complete`
+request with the `h` flag gets the first 40 (`wire::HEAD_ROWS`). In front of them
+comes `\x1fsize\t<rows>\t<display cells>\t<description cells>\t<wide icon>`,
+which describes the whole list. The widget used to measure every row itself, the
+largest single cost of a long reply. When the selection moves past the
+40th row, or up from the top to the last one, the widget asks once more without
+the flag (`__nerv_fill_items`). The row the ghost names is always part of the
+head, since the widget puts it first. An older daemon ignores the flag and sends
+no size line; the widget then measures the rows as before.
+
+**Typing faster than the popup.** A popup nobody sees is not computed:
+
+- While another key is already waiting (`PENDING`), `__nerv_complete` returns at
+  once and the last key of the burst does the work. A key that acts on the popup
+  (Tab, Enter, an arrow) first catches up (`__nerv_catch_up`), so a burst ends
+  the same as the same keys typed slowly.
+- While waiting for a slow reply the widget looks for a typed key every 10 ms and
+  gives the wait up when there is one. The late reply is skipped by its sequence
+  number.
+
+`scripts/e2e-zle-burst.py` checks both, and the paging above.
+`scripts/bench-keystroke.py` times the real widget, key written to popup painted.
+With the 0.1.60 release and this one typing in turn on an idle machine
+(M3 Max, 8 rounds, 10 lines from `gi` to `aws ec2 des`):
+
+| | p50 | p95 | `aws ec2 des` p50 |
+|---|---|---|---|
+| One key at a time | 4.7 → 4.0 ms | 30.9 → 14.1 ms | 8.8 → 6.1 ms |
+| The line in one burst | 33.4 → 8.8 ms | 188.9 → 14.2 ms | 188.9 → 13.2 ms |
 
 **Failure handling.**
 

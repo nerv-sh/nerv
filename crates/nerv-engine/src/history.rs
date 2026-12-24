@@ -286,6 +286,31 @@ impl Aggregates {
         self.ids.get(s).copied()
     }
 
+    /// Add the runs of command `cmd` to a word it contains.
+    fn count_runs(
+        &self,
+        t: &mut TokenStat,
+        cmd: u32,
+        st: Stat,
+        cwd: Option<u32>,
+        prev: Option<u32>,
+        head: Option<u32>,
+    ) {
+        let runs = |map: &FxMap<(u32, u32), u32>, key: Option<(u32, u32)>| {
+            key.and_then(|k| map.get(&k)).copied().unwrap_or(0)
+        };
+        t.count = t.count.saturating_add(st.count);
+        t.ok = t.ok.saturating_add(st.ok);
+        t.last = t.last.max(st.last);
+        t.in_dirs = t.in_dirs.saturating_add(st.in_dirs);
+        let here = runs(&self.dirs, cwd.map(|c| (cmd, c)));
+        t.here = t.here.saturating_add(here);
+        let after_prev = runs(&self.seq, prev.map(|p| (p, cmd)));
+        t.after_prev = t.after_prev.saturating_add(after_prev);
+        let after_head = runs(&self.seq_head, head.map(|h| (h, cmd)));
+        t.after_head = t.after_head.saturating_add(after_head);
+    }
+
     fn add(&mut self, e: &Entry) {
         self.rows += 1;
         self.generation += 1;
@@ -546,9 +571,6 @@ impl HistoryStore {
         let cwd = a.id(cwd);
         let prev_id = a.id(prev);
         let head_id = head(prev).and_then(|h| a.id(&h));
-        let seq = |map: &FxMap<(u32, u32), u32>, key: Option<u32>, cmd: u32| {
-            key.map_or(0, |k| map.get(&(k, cmd)).copied().unwrap_or(0))
-        };
         let start: Arc<str> = Arc::from(prefix.as_str());
         for (norm, cmd) in a.words.range((start, 0)..) {
             let Some(rest) = norm.strip_prefix(prefix.as_str()) else {
@@ -563,7 +585,6 @@ impl HistoryStore {
             }
             let next = next.as_ref();
             let st = a.stats[*cmd as usize];
-            let here = cwd.map_or(0, |c| a.dirs.get(&(*cmd, c)).copied().unwrap_or(0));
             // Most entries under a prefix share a few next words; look the
             // key up before allocating one.
             let key = token_key(next);
@@ -579,13 +600,7 @@ impl HistoryStore {
             let Some(t) = out.tokens.get_mut(key) else {
                 continue;
             };
-            t.count = t.count.saturating_add(st.count);
-            t.ok = t.ok.saturating_add(st.ok);
-            t.last = t.last.max(st.last);
-            t.here = t.here.saturating_add(here);
-            t.in_dirs = t.in_dirs.saturating_add(st.in_dirs);
-            t.after_prev = t.after_prev.saturating_add(seq(&a.seq, prev_id, *cmd));
-            t.after_head = t.after_head.saturating_add(seq(&a.seq_head, head_id, *cmd));
+            a.count_runs(t, *cmd, st, cwd, prev_id, head_id);
         }
         let out = Arc::new(out);
         if let Some(cache) = cache.as_deref_mut() {
@@ -597,6 +612,52 @@ impl HistoryStore {
                 signals: out.clone(),
             });
         }
+        out
+    }
+
+    /// The same for the command word itself: every first word of a recorded
+    /// command that extends `partial`, as it was typed (`g`, not the `git`
+    /// it expands to). Not cached: the range is only the commands that
+    /// start with `partial`, and it narrows with every letter.
+    pub fn command_signals(&self, partial: &str, cwd: &str, prev: &str) -> TokenSignals {
+        let mut out = TokenSignals::default();
+        if partial.is_empty() {
+            return out;
+        }
+        let Ok(a) = self.agg.lock() else {
+            return out;
+        };
+        let cwd = a.id(cwd);
+        let prev_id = a.id(prev);
+        let head_id = head(prev).and_then(|h| a.id(&h));
+        let mut keep = |t: TokenStat| {
+            if !t.word.is_empty() {
+                // A second stretch (`git` before a U+3000) is a stray line.
+                out.tokens.entry(t.word.clone()).or_insert(t);
+            }
+        };
+        let mut run = TokenStat::default();
+        let from = (
+            std::ops::Bound::Included(partial),
+            std::ops::Bound::Unbounded,
+        );
+        for (line, &cmd) in a.ids.range::<str, _>(from) {
+            if !line.starts_with(partial) {
+                break;
+            }
+            let st = a.stats[cmd as usize];
+            let Some(name) = line.split_whitespace().next().filter(|_| st.count > 0) else {
+                continue;
+            };
+            // The range is sorted, so the lines of one name sit together
+            // (`git` alone can have thousands): look it up once.
+            if run.word != name {
+                keep(std::mem::take(&mut run));
+                run.word = name.to_string();
+            }
+            a.count_runs(&mut run, cmd, st, cwd, prev_id, head_id);
+        }
+        keep(run);
         out
     }
 
@@ -1642,6 +1703,26 @@ mod tests {
         assert!(store.token_signals(&[], "/r", "").tokens.is_empty());
         // The typed form of the word is kept for rows the spec lacks.
         assert_eq!(deeper.get("main").unwrap().word, "main");
+    }
+
+    #[test]
+    fn command_signals_count_the_first_word_as_typed() {
+        let store = HistoryStore::empty();
+        let mut aliased = at("g status", "/r", "make", NOW);
+        aliased.expanded = "git status".into();
+        store.record(aliased).unwrap();
+        store.record(at("git push", "/r", "", NOW)).unwrap();
+        store.record(at("git", "/other", "make", NOW)).unwrap();
+        let sig = store.command_signals("g", "/r", "make");
+        let git = sig.get("git").unwrap();
+        assert_eq!(
+            (git.count, git.here, git.in_dirs, git.after_prev),
+            (2, 1, 2, 1)
+        );
+        assert_eq!(sig.get("g").unwrap().count, 1);
+        assert!(store.command_signals("git ", "/r", "").get("git").is_some());
+        assert!(store.command_signals("x", "/r", "").tokens.is_empty());
+        assert!(store.command_signals("", "/r", "").tokens.is_empty());
     }
 
     #[test]

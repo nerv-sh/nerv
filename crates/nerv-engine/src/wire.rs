@@ -24,7 +24,14 @@
 //! | `record` | command, expanded, cwd, exit, prev | none |
 //!
 //! `flags` holds `c` when the widget reads the shell-completion exit codes
-//! (`--compsys`). `seq` is echoed on the end line, so a reply that arrives
+//! (`--compsys`), and `h` when it wants only the head of a long list: the
+//! first [`HEAD_ROWS`] rows, behind a `\x1fsize\t<rows>\t<display cells>\t
+//! <description cells>\t<wide icon 0|1>` line that describes the whole list
+//! ([`head_reply`]). The popup draws eight rows; building, sending and
+//! measuring four hundred was most of an `aws ` keystroke. The widget asks
+//! again without `h` when the selection moves past the head. A daemon that
+//! does not know the flag sends every row and no size line, and the widget
+//! measures them itself. `seq` is echoed on the end line, so a reply that arrives
 //! after the widget gave up on it is recognised and skipped.
 
 use crate::{Request, Response, Suggestion};
@@ -88,6 +95,12 @@ pub fn is_disguising_char(c: char) -> bool {
     )
 }
 
+/// Printable ASCII only, so nothing here has a char to replace: true of
+/// nearly every row, and a byte scan where the replacing walks chars.
+fn is_plain(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
 /// Text from outside — file names, spec fields, generator output,
 /// history — made safe to show: tab, newline and CR become a space (the
 /// row format), every other [`is_unsafe_char`] or [`is_disguising_char`]
@@ -95,6 +108,9 @@ pub fn is_disguising_char(c: char) -> bool {
 /// shows an unprintable name. Removing them instead would make two names
 /// look alike.
 pub fn display_text(s: &str) -> String {
+    if is_plain(s) {
+        return s.to_string();
+    }
     s.chars()
         .map(|c| match c {
             '\t' | '\n' | '\r' => ' ',
@@ -110,6 +126,9 @@ pub fn display_text(s: &str) -> String {
 /// none). An [`is_disguising_char`] stays: it is part of the real name,
 /// and `?` in its place would insert another one.
 pub fn insertion_field(s: &str) -> String {
+    if is_plain(s) {
+        return s.to_string();
+    }
     s.chars()
         .map(|c| match c {
             '\t' | '\n' | '\r' => ' ',
@@ -124,7 +143,7 @@ pub fn insertion_field(s: &str) -> String {
 /// [`is_unsafe_char`] may not: a newline runs what follows it, an escape
 /// drives the terminal, and a substituted spelling names another file.
 pub fn is_safe_insertion(s: &str) -> bool {
-    !s.chars().any(is_unsafe_char)
+    is_plain(s) || !s.chars().any(is_unsafe_char)
 }
 
 /// A reply's rows made safe for every client: a row whose insertion is
@@ -133,17 +152,21 @@ pub fn is_safe_insertion(s: &str) -> bool {
 /// once, where both the JSON reply (PTY mode) and the text rows (the zsh
 /// widget) are built.
 pub fn sanitize_suggestions(items: Vec<Suggestion>) -> Vec<Suggestion> {
+    let shown = |s: String| if is_plain(&s) { s } else { display_text(&s) };
     items
         .into_iter()
         .filter(|s| is_safe_insertion(&s.insertion))
         .map(|mut s| {
-            s.display = display_text(&s.display);
-            s.description = s.description.map(|d| display_text(&d));
-            s.icon = s.icon.map(|i| display_text(&i));
+            s.display = shown(s.display);
+            s.description = s.description.map(shown);
+            s.icon = s.icon.map(shown);
             s
         })
         .collect()
 }
+
+/// Characters of a description that travel ([`wire_desc`]).
+const DESC_CHARS: usize = 200;
 
 /// The popup footer shows a single clamped line, so shipping a full
 /// multi-hundred-char description (aws service blurbs run 500–2000 chars)
@@ -153,12 +176,11 @@ pub fn sanitize_suggestions(items: Vec<Suggestion>) -> Vec<Suggestion> {
 /// the tab-separated wire format) and cap the length; the widget clamps
 /// to the box width anyway.
 pub fn wire_desc(desc: &str) -> String {
-    const MAX: usize = 200;
     let cleaned = wire_field(desc);
-    if cleaned.chars().count() <= MAX {
+    if cleaned.len() <= DESC_CHARS || cleaned.chars().count() <= DESC_CHARS {
         cleaned
     } else {
-        let mut out: String = cleaned.chars().take(MAX).collect();
+        let mut out: String = cleaned.chars().take(DESC_CHARS).collect();
         out.push('…');
         out
     }
@@ -282,6 +304,70 @@ pub fn complete_output(resp: Response, compsys: bool, ghost: bool) -> CompleteOu
     out
 }
 
+/// Rows a head-only reply carries: five popup screens, so the second
+/// request comes only from someone paging through a long list.
+pub const HEAD_ROWS: usize = 40;
+
+/// Cut a reply to its first [`HEAD_ROWS`] rows and describe the whole of
+/// it in a size line: how many rows there are, and the widths the widget
+/// sizes its box by (__nerv_measure_items measures the same things).
+///
+/// The widget moves the row its ghost names to the top. That row comes
+/// along whatever its place, as the last of the head. Without a ranked
+/// ghost the widget looks one up itself and may name any row, so nothing
+/// is cut then.
+fn head_reply(typed: &str, resp: Response) -> (Response, Option<String>) {
+    use unicode_width::UnicodeWidthStr;
+    let Response::Suggestions {
+        mut items,
+        token_complete,
+        unspecced,
+        ghost: Some(ghost),
+    } = resp
+    else {
+        return (resp, None);
+    };
+    let (mut disp, mut desc, mut wide) = (0, 0, false);
+    for s in &items {
+        disp = disp.max(s.display.width());
+        let d = s.description.as_deref().unwrap_or("");
+        // A path is shortened in the footer and never sets the width.
+        if !d.starts_with(['/', '~']) {
+            desc = desc.max(if d.len() <= DESC_CHARS {
+                d.width()
+            } else {
+                wire_desc(d).width()
+            });
+        }
+        wide |= s.icon.as_deref().is_some_and(|i| !i.is_ascii());
+    }
+    let size = format!(
+        "{US}size\t{}\t{disp}\t{desc}\t{}",
+        items.len(),
+        u8::from(wide)
+    );
+    if items.len() > HEAD_ROWS {
+        let rest = ghost.strip_prefix(typed).unwrap_or("");
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            let word = typed.len() - typed.rsplit(char::is_whitespace).next().unwrap_or("").len();
+            let want = ghost[word..].split_whitespace().next().unwrap_or("");
+            if let Some(at) = items.iter().position(|s| s.insertion == want) {
+                if at >= HEAD_ROWS {
+                    items.swap(at, HEAD_ROWS - 1);
+                }
+            }
+        }
+        items.truncate(HEAD_ROWS);
+    }
+    let resp = Response::Suggestions {
+        items,
+        token_complete,
+        unspecced,
+        ghost: Some(ghost),
+    };
+    (resp, Some(size))
+}
+
 /// The last line of a socket reply.
 pub fn end_line(seq: &str, code: i32) -> String {
     format!("\x1fend\t{}\t{code}", wire_field(seq))
@@ -328,11 +414,25 @@ pub enum TextRequest {
         seq: String,
         request: Request,
         compsys: bool,
+        head: bool,
     },
     /// Reply with the ghost row, if any, and an end line.
     Predict { seq: String, request: Request },
     /// Fire-and-forget: no reply at all.
     Record(Request),
+}
+
+impl TextRequest {
+    /// The line as typed, which the ghost continues.
+    fn typed(&self) -> &str {
+        match self {
+            Self::Complete {
+                request: Request::Complete { line, typed, .. },
+                ..
+            } => typed.as_deref().unwrap_or(line),
+            _ => "",
+        }
+    }
 }
 
 /// Whether `line` is a text request: its first field is a known verb.
@@ -365,6 +465,7 @@ pub fn parse_text_request(line: &str) -> Result<TextRequest, String> {
                     typed: some(field(6)),
                 },
                 compsys: field(7).contains('c'),
+                head: field(7).contains('h'),
             })
         }
         Some("predict") => Ok(TextRequest::Predict {
@@ -406,9 +507,21 @@ pub fn text_error_reply(head: &str) -> Vec<String> {
 /// the end line, or nothing for a fire-and-forget verb.
 pub fn text_reply(req: &TextRequest, resp: Response) -> Vec<String> {
     match req {
-        TextRequest::Complete { seq, compsys, .. } => {
+        TextRequest::Complete {
+            seq, compsys, head, ..
+        } => {
+            let (resp, size) = if *head {
+                head_reply(req.typed(), resp)
+            } else {
+                (resp, None)
+            };
             let out = complete_output(resp, *compsys, true);
             let mut lines = out.lines;
+            if let Some(size) = size {
+                // Behind the ghost line, in front of the rows.
+                let at = usize::from(lines.first().is_some_and(|l| l.starts_with(US)));
+                lines.insert(at, size);
+            }
             lines.push(end_line(seq, out.code));
             lines
         }
@@ -528,6 +641,7 @@ mod tests {
                     typed: Some("g ch".into()),
                 },
                 compsys: true,
+                head: false,
             }
         );
         let bare =
@@ -536,6 +650,7 @@ mod tests {
             bare,
             TextRequest::Complete {
                 compsys: false,
+                head: false,
                 request: Request::Complete {
                     cwd: None,
                     prev: None,
@@ -608,6 +723,55 @@ mod tests {
         );
         let rec = parse_text_request(&text(&["record", "ls", "", "/", "0", ""])).unwrap();
         assert!(text_reply(&rec, Response::empty("recorded")).is_empty());
+    }
+
+    fn rows(n: usize, ghost: Option<&str>) -> Response {
+        Response::Suggestions {
+            items: (1..=n)
+                .map(|i| Suggestion {
+                    insertion: format!("sub-{i}"),
+                    display: format!("sub-{i}"),
+                    description: Some(if i == n { "가나다" } else { "/a/long/path" }.into()),
+                    ..Suggestion::default()
+                })
+                .collect(),
+            token_complete: false,
+            unspecced: false,
+            ghost: ghost.map(Into::into),
+        }
+    }
+
+    fn head_lines(resp: Response) -> Vec<String> {
+        let req = parse_text_request(&text(&[
+            "complete", "1", "big s", "5", "", "", "big s", "ch",
+        ]));
+        text_reply(&req.unwrap(), resp)
+    }
+
+    /// The size line describes the rows that were cut too: the widest
+    /// name and description here are on the last row.
+    #[test]
+    fn a_head_reply_cuts_long_lists_and_measures_all_of_them() {
+        let lines = head_lines(rows(120, Some("")));
+        assert_eq!(lines[1], "\x1fsize\t120\t7\t6\t0");
+        assert_eq!(lines.len(), 2 + HEAD_ROWS + 1);
+        assert!(lines[2].starts_with("sub-1\t"));
+        let short = head_lines(rows(3, Some("")));
+        assert_eq!(short.len(), 2 + 3 + 1);
+        assert_eq!(short[1], "\x1fsize\t3\t5\t6\t0");
+    }
+
+    /// The widget puts the row the ghost names first, so a cut must not
+    /// lose it; and without a ranked ghost the widget may name any row.
+    #[test]
+    fn a_head_reply_keeps_the_row_the_ghost_names() {
+        let lines = head_lines(rows(120, Some("big sub-99 --now")));
+        assert!(lines.iter().any(|l| l.starts_with("sub-99\t")));
+        assert_eq!(lines.len(), 2 + HEAD_ROWS + 1);
+        // The rows in front of it keep their places.
+        assert!(lines[HEAD_ROWS].starts_with("sub-39\t"));
+        let uncut = head_lines(rows(120, None));
+        assert_eq!(uncut.len(), 120 + 1, "no size line, every row");
     }
 
     #[test]

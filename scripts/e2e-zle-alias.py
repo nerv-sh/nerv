@@ -16,6 +16,7 @@ Requires: cargo-built debug binaries, zsh on PATH.
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -114,7 +115,9 @@ def main():
         proc, master = spawn_shell(env)
         pump(master, 2.0)
         os.write(master, b"g co")
-        out = pump(master, 2.5)
+        # Colours go: the match highlight splits a name (`co` + `mmit`), and
+        # keys written in one burst paint only the last key's popup.
+        out = re.sub(rb"\x1b\[[0-9;]*m", b"", pump(master, 2.5))
         expanded = b"checkout" in out and b"commit" in out
         log(f"alias g=git: checkout={b'checkout' in out} commit={b'commit' in out}")
         teardown(proc, master)
