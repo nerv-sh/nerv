@@ -334,8 +334,10 @@ no size line; the widget then measures the rows as before.
 
 - While another key is already waiting (`PENDING`), `__nerv_complete` returns at
   once and the last key of the burst does the work. A key that acts on the popup
-  (Tab, Enter, an arrow) first catches up (`__nerv_catch_up`), so a burst ends
-  the same as the same keys typed slowly.
+  (Tab, an arrow) first catches up (`__nerv_catch_up`), so a burst ends the same
+  as the same keys typed slowly.
+- Enter does not catch up. Nobody saw a row to pick, so it runs the line as
+  typed. `tmux send-keys 'cmd' Enter` arrives like this.
 - While waiting for a slow reply the widget looks for a typed key every 10 ms and
   gives the wait up when there is one. The late reply is skipped by its sequence
   number.

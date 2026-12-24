@@ -1432,7 +1432,8 @@ __nerv_complete() {
   # last key of a burst asks the daemon. Whatever comes next
   # catches up: a typed key right here, a widget nerv does not
   # wrap through the pre-redraw hook, and the widgets that act on the
-  # popup (Tab, Enter, arrows) through __nerv_catch_up.
+  # popup (Tab, arrows) through __nerv_catch_up. Enter then runs the line
+  # as typed (__nerv_line_finish).
   if [[ $1 != now ]] && (( PENDING || KEYS_QUEUED_COUNT )); then
     __nerv_defer
     return
@@ -1648,6 +1649,14 @@ __nerv_complete() {
     sized=0
     # rc 6's "typed token is complete" described the rows just replaced.
     token_complete=0
+    # zsh offers the typed word itself as a match (`a:$HOME`). Picking it
+    # would only quote it, so it goes, and Enter runs the line.
+    if [[ $LBUFFER != *[[:space:]] ]]; then
+      local -a typed_words=("${(z)LBUFFER}")
+      local same="${(b)${(Q)typed_words[-1]}}"$'\t'
+      rlines=("${(@)rlines:#${~same}*}")
+      (( ${#rlines} < ${#__NERV_COMPSYS_ROWS} )) && token_complete=1
+    fi
   fi
 
   if (( ${#rlines} == 0 )); then
@@ -1909,7 +1918,10 @@ __nerv_insert_and_requery() {
 
 # Enter: select if popup, else execute
 __nerv_line_finish() {
-  __nerv_catch_up
+  # The popup for this line was put off (__nerv_defer): nobody saw a row to
+  # pick, so Enter runs what was typed. A tool that sends a whole line and
+  # Enter in one write (tmux send-keys) depends on it.
+  [[ $__NERV_PREV_LBUFFER == $'\x00' ]] && __NERV_SELECTED=0
   # Enter inserts the highlighted item ONLY when a real item is selected
   # (SELECTED >= 1). It does not run it: an arrowed-to `src/` after
   # `cat ` lands on the line and stays, so a mis-highlight costs nothing
@@ -1936,7 +1948,9 @@ __nerv_line_finish() {
   (( __NERV_ACTIVE )) && { __NERV_ACTIVE=0; zle -R ""; }
   # A stale `…loading` hint must not outlive the line it belonged to.
   __nerv_clear_loading
-  __NERV_PREV_LBUFFER=""
+  # Seen: the redraw that ends the line must not complete it again and
+  # leave a fresh ghost behind. The next prompt resets it.
+  __NERV_PREV_LBUFFER=$LBUFFER
   __NERV_SELECTED=0
   __NERV_ITEMS=()
   # An unaccepted ghost is not part of the command: keep it out of the
