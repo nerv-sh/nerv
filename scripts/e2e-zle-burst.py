@@ -3,7 +3,8 @@
 The widget skips completion while more keys are waiting and catches up at
 the last one, or at the key that acts on the popup. So a line written in
 one burst must leave the same screen as the same keys typed slowly, also
-when the burst ends in Tab or Enter.
+when the burst ends in Tab. Enter is the exception: at the end of a burst it
+runs the line as typed, since no popup was there to pick from.
 
 Over the socket a long list arrives as its first rows only; the rest is
 fetched when the selection moves past them. The box must count all of
@@ -37,6 +38,8 @@ def screen(sh):
 def typed(env, home, keys, burst):
     """The settled screen after `keys`, in one write or one by one."""
     sh = Shell(env, home)
+    # Keys sent before zle is up are echoed by the terminal.
+    sh.settle(lambda: sh.cursor_line().startswith(PROMPT.rstrip()), seconds=20)
     try:
         if burst:
             os.write(sh.master, "".join(keys).encode())
@@ -67,7 +70,7 @@ def main():
     with open(env["NERV_HISTORY_FILE"], "w") as f:
         f.write(f"{int(time.time())}\t0\t/elsewhere\t\tunrelated command\t\n")
     with open(os.path.join(home, ".zshrc"), "w") as f:
-        f.write(f"PS1='{PROMPT}'\nunsetopt BEEP\nprint -s 'git c'\nbig() {{ print -r -- \"ran:$*\" }}\n"
+        f.write(f"PS1='{PROMPT}'\nunsetopt BEEP\nautoload -Uz compinit; compinit -u -D\nprint -s 'git c'\nbig() {{ print -r -- \"ran:$*\" }}\n"
                 f'eval "$({NERV} init zsh)"\n')
     # Once ahead, so no shell prints the "installed" notice.
     subprocess.run([NERV, "init", "zsh"], env=env, capture_output=True)
@@ -78,7 +81,6 @@ def main():
             "word finished": [*"git checkout "],
             "backspaces": [*"git checkout", BS, BS, BS, BS],
             "burst ends in Tab": [*"git che", TAB],
-            "burst ends in Enter on a row": [*"git che", ENTER],
             "burst ends in arrows": [*"git c", DOWN, DOWN],
             "burst ends in an unwrapped key": [*"git che x", "\x01"],
             "cursor moved back": [*"git che", LEFT, LEFT],
@@ -88,6 +90,25 @@ def main():
         }.items():
             slow, fast = typed(env, home, keys, False), typed(env, home, keys, True)
             check(name, slow == fast, f"--- slow\n{slow}\n--- burst\n{fast}")
+
+        for line, want in {
+            "big sub-00": "ran:sub-00",  # rows match, none was seen
+            "print -r -- a:${+functions[big]}:$HOME": f"a:1:{home}",  # zsh offers the word itself
+        }.items():
+            shown = typed(env, home, [*line, ENTER], True).splitlines()
+            check(f"Enter runs the burst as typed: {line}",
+                  want in shown and PROMPT + line in shown, "\n".join(shown))
+        # Text, a pause, Enter: the popup is up by then, and the typed word
+        # is not a pick.
+        sh = Shell(env, home)
+        try:
+            os.write(sh.master, b"print -r -- a:$HOME")
+            sh.settle(seconds=2.0)
+            sh.key(ENTER)
+            sh.settle(lambda: f"a:{home}" in screen(sh).splitlines())
+            check("Enter after a pause runs a complete word", f"a:{home}" in screen(sh).splitlines(), screen(sh))
+        finally:
+            sh.close()
 
         # Keys that arrive while the daemon is still busy with the last one:
         # the widget drops that wait, and must not take the late reply for
