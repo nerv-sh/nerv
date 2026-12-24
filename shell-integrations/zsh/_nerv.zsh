@@ -48,6 +48,13 @@ typeset -gi __NERV_SELECTED=0
 # where the sentinel is hidden and SELECTED indexes items 1..N directly.
 typeset -gi __NERV_HAS_SENTINEL=0
 typeset -ga __NERV_ITEMS=()
+# How many rows the popup has. Over the socket only the first screens of a
+# long list arrive (`wire::HEAD_ROWS`); the rest is asked for when the
+# selection moves past them (__nerv_fill_items), with the request kept in
+# __NERV_ITEMS_REQ and the ghost that ordered the rows in __NERV_ITEMS_GHOST.
+typeset -gi __NERV_TOTAL=0
+typeset -ga __NERV_ITEMS_REQ=()
+typeset -g __NERV_ITEMS_GHOST=""
 typeset -gi __NERV_ACTIVE=0
 # Rows currently reserved via `zle -R`. Lets show_popup skip re-issuing
 # the reservation (and its flicker-inducing blank frame) when a redraw
@@ -168,6 +175,7 @@ __nerv_clear_state_vars() {
   __NERV_RESERVED=0
   __NERV_PAINTED=""
   __NERV_ITEMS=()
+  __NERV_TOTAL=0
 }
 
 # The loading hint goes with the popup: any widget path that drops one
@@ -265,21 +273,44 @@ __nerv_measure_items() {
 # [1..N] (1→2→…→N→1). Tabbing past the last item lands on the sentinel
 # when there is one, else back on the first item.
 __nerv_cycle_next() {
-  local n=${#__NERV_ITEMS}
+  local n=$__NERV_TOTAL
   if (( __NERV_HAS_SENTINEL )); then
     (( __NERV_SELECTED = (__NERV_SELECTED + 1) % (n + 1) ))
   else
     (( __NERV_SELECTED = __NERV_SELECTED % n + 1 ))
   fi
+  __nerv_fill_items
 }
 
 __nerv_cycle_prev() {
-  local n=${#__NERV_ITEMS}
+  local n=$__NERV_TOTAL
   if (( __NERV_HAS_SENTINEL )); then
     (( __NERV_SELECTED = (__NERV_SELECTED + n) % (n + 1) ))
   else
     (( __NERV_SELECTED = (__NERV_SELECTED + n - 2) % n + 1 ))
   fi
+  __nerv_fill_items
+}
+
+# Fetch the whole list once the selection leaves the rows that came with
+# the keystroke. Costs what every keystroke used to: only someone paging
+# through a long list pays it, once per list. When the daemon is gone or
+# answers with nothing, the list ends at the rows already here.
+__nerv_fill_items() {
+  (( __NERV_SELECTED > ${#__NERV_ITEMS} )) || return 0
+  local REPLY hist_ghost=$__NERV_ITEMS_GHOST
+  local -a rlines
+  if __nerv_sock_call 2 complete "${__NERV_ITEMS_REQ[@]}"; then
+    rlines=("${(@)__NERV_SOCK_LINES:#}")
+    [[ "${rlines[1]}" == $'\x1f'ghost$'\t'* ]] && rlines[1]=()
+    if (( ${#rlines} )); then
+      __nerv_finish_rows
+      __NERV_ITEMS=("${rlines[@]}")
+    fi
+  fi
+  __NERV_TOTAL=${#__NERV_ITEMS}
+  (( __NERV_SELECTED > __NERV_TOTAL )) && __NERV_SELECTED=$__NERV_TOTAL
+  return 0
 }
 
 # Best-effort on-screen column (1-based) of the input cursor, so the
@@ -349,7 +380,7 @@ __nerv_max_vis() {
 
 __nerv_show_popup() {
   local -a items=("$@")
-  local total=${#items}
+  local total=$__NERV_TOTAL
   local REPLY; __nerv_max_vis
   local MAX_VIS=$REPLY
   local visible=$total
@@ -1210,6 +1241,10 @@ __nerv_sock_send() {
 # Blocks are joined as bytes, so a character split between two blocks
 # comes back whole. Rows never hold \x1f (wire_field escapes it), so
 # `\x1fend\t<seq>\t` only ever starts an end line.
+#
+# Returns 2 when __NERV_SOCK_YIELD is set and a key arrived before the
+# reply did: the key goes first, and the next read skips the late rows.
+typeset -gi __NERV_SOCK_YIELD=0
 __nerv_sock_read() {
   # Bytes, not characters: every test and cut below is on byte offsets,
   # and character-aware string operations cost ~1 ms each on a 70 KB
@@ -1222,6 +1257,7 @@ __nerv_sock_read() {
   # The bound covers the whole reply, not each block: a peer that trickles
   # bytes without an end line must not hold the keystroke for ever.
   local -F deadline=$(( EPOCHREALTIME + $2 )) left
+  local -i rc
   # Blocks go in an array and are joined once: appending each one to a
   # string copies the whole string, so the cost grew with every block.
   local -a blocks=("$__NERV_SOCK_BUF")
@@ -1257,8 +1293,22 @@ __nerv_sock_read() {
       return 1
     fi
     left=$(( deadline - EPOCHREALTIME ))
-    if (( left <= 0 || total > __NERV_SOCK_MAX )) \
-       || ! sysread -t $left -s 262144 -i $__NERV_SOCK_FD chunk; then
+    if (( left <= 0 || total > __NERV_SOCK_MAX )); then
+      __nerv_sock_close
+      return 1
+    fi
+    # Waiting for a slow reply, look up every 10 ms for a typed key.
+    (( __NERV_SOCK_YIELD && left > 0.01 )) && left=0.01
+    sysread -t $left -s 262144 -i $__NERV_SOCK_FD chunk
+    rc=$?
+    if (( rc == 4 )); then  # timed out
+      if (( __NERV_SOCK_YIELD && (PENDING || KEYS_QUEUED_COUNT) )); then
+        __NERV_SOCK_BUF=${(j::)blocks}
+        __NERV_SOCK_LINES=()
+        return 2
+      fi
+      continue
+    elif (( rc )); then
       __nerv_sock_close
       return 1
     fi
@@ -1302,6 +1352,67 @@ __nerv_clear_loading() {
   zle -M ""
 }
 
+# The reply rows as the popup shows them: shell names labelled, the row the
+# ghost names first. Edits the caller's `rlines`; reads its `hist_ghost`.
+__nerv_finish_rows() {
+  # Shell-name rows arrive with the engine's generic description. The
+  # shell knows what each name really is: an alias paints its expansion
+  # ($aliases is already loaded for line expansion), a builtin or
+  # reserved word says so. A function keeps the generic label.
+  local __sn_i __sn_ins __sn_desc tab=$'\t'
+  for (( __sn_i = 1; __sn_i <= ${#rlines}; __sn_i++ )); do
+    __sn_ins="${rlines[__sn_i]%%$tab*}"
+    if (( ${+aliases[$__sn_ins]} )); then
+      __sn_desc="alias → ${aliases[$__sn_ins]}"
+    elif (( ${+functions[$__sn_ins]} )); then
+      continue
+    elif (( ${+builtins[$__sn_ins]} )); then
+      __sn_desc="builtin"
+    elif (( ${reswords[(Ie)$__sn_ins]} )); then
+      __sn_desc="reserved word"
+    else
+      continue
+    fi
+    local -a __sn_fields=("${(@ps:\t:)rlines[__sn_i]}")
+    # Only rows the engine sourced from the shell-name registry — a spec
+    # row that happens to share the name (`git gr` → `grep`) keeps its own.
+    if [[ "${__sn_fields[3]}" == "shell function" ]]; then
+      __sn_fields[3]="$__sn_desc"
+      rlines[__sn_i]="${(pj:\t:)__sn_fields}"
+      # The daemon sized the box by the generic label.
+      (( ${(m)#__sn_desc} > __NERV_MAXDESC )) && __NERV_MAXDESC=${(m)#__sn_desc}
+    fi
+  done
+  # The ghost and the popup must not disagree: when the history ghost
+  # continues the word being typed into one of the rows (`yarn we` +
+  # ghost `b:start` → `web:start`), that row goes first, so the selection
+  # Enter and Tab act on is the one the grey text shows. The ghost's next
+  # word is compared to each row's insertion; a ghost that starts with a
+  # space finished the word already and names no row.
+  if [[ -n "$hist_ghost" && "$hist_ghost" != [[:space:]]* ]]; then
+    local want="${LBUFFER##*[[:space:]]}${hist_ghost%%[[:space:]]*}" __gi
+    for (( __gi = 2; __gi <= ${#rlines}; __gi++ )); do
+      if [[ "${rlines[__gi]%%$tab*}" == "$want" ]]; then
+        rlines=("${rlines[__gi]}" "${(@)rlines[1,__gi-1]}" "${(@)rlines[__gi+1,-1]}")
+        break
+      fi
+    done
+  fi
+}
+
+# Leave the popup to a later key: PREV becomes a line nobody can type, so
+# the next __nerv_complete runs whatever the line is by then.
+__nerv_defer() {
+  __NERV_PREV_LBUFFER=$'\x00'
+  # The ghost continues the line as it was: Right-arrow or End would glue
+  # it to the newer one.
+  __nerv_ghost ""
+}
+__nerv_catch_up() {
+  [[ $__NERV_PREV_LBUFFER == $'\x00' ]] || return 0
+  __nerv_complete now
+}
+
 __nerv_complete() {
   if [[ -n "${NERV_DEBUG:-}" ]]; then
     print -r -- "[$(date +%H:%M:%S.%N)] complete LBUFFER=[$LBUFFER] PREV=[$__NERV_PREV_LBUFFER] ACTIVE=$__NERV_ACTIVE ITEMS=${#__NERV_ITEMS} CURSOR=$CURSOR" >> /tmp/nerv-debug.log
@@ -1315,6 +1426,17 @@ __nerv_complete() {
   # (`__nerv_insert_selected` strips the partial word from RBUFFER).
   # Quoted strings stay empty via the engine's `cursor_in_open_quote`.
   [[ "$LBUFFER" == "$__NERV_PREV_LBUFFER" ]] && return
+  # Another key is waiting already (fast typing, a held key, a paste
+  # without bracketed paste): its popup would replace this one before
+  # anyone sees it, and zle itself does not redraw now either. Only the
+  # last key of a burst asks the daemon. Whatever comes next
+  # catches up: a typed key right here, a widget nerv does not
+  # wrap through the pre-redraw hook, and the widgets that act on the
+  # popup (Tab, Enter, arrows) through __nerv_catch_up.
+  if [[ $1 != now ]] && (( PENDING || KEYS_QUEUED_COUNT )); then
+    __nerv_defer
+    return
+  fi
   __NERV_PREV_LBUFFER="$LBUFFER"
   __NERV_SELECTED=0
   __NERV_RANKED_FOR=$LBUFFER __NERV_RANKED="" __NERV_PREFILLED=""
@@ -1391,11 +1513,21 @@ __nerv_complete() {
   # the exit codes stay the pre-fallback ones.
   local -a compsys_flag=(--compsys)
   [[ "${NERV_COMPSYS:-1}" == 0 ]] && compsys_flag=()
-  local rc
+  local -i rc sized=0
   # The socket first; a cold spec parse can take a while, so its read
-  # bound is generous. The fork path answers the same rows.
-  if __nerv_sock_call 2 complete "$send_line" ${#send_line} "${PWD:A}" \
-       "$__NERV_PREV_CMD" "$LBUFFER" "${compsys_flag:+c}"; then
+  # bound is generous. The fork path answers the same rows. The `h` flag
+  # asks for the head of a long list only (see __NERV_TOTAL).
+  __NERV_ITEMS_REQ=("$send_line" ${#send_line} "${PWD:A}" \
+    "$__NERV_PREV_CMD" "$LBUFFER" "${compsys_flag:+c}")
+  [[ $1 == now ]] || __NERV_SOCK_YIELD=1
+  __nerv_sock_call 2 complete "${(@)__NERV_ITEMS_REQ[1,-2]}" "${__NERV_ITEMS_REQ[-1]}h"
+  rc=$?
+  __NERV_SOCK_YIELD=0
+  if (( rc == 2 )); then
+    # A key came first.
+    __nerv_defer
+    return
+  elif (( rc == 0 )); then
     rlines=("${(@)__NERV_SOCK_LINES:#}")
     rc=$REPLY
   else
@@ -1481,6 +1613,15 @@ __nerv_complete() {
     __nerv_history_ghost
     hist_ghost=$REPLY
   fi
+  # The daemon measured the whole list for the box (__nerv_measure_items)
+  # and says how long it is.
+  if [[ "${rlines[1]}" == $'\x1f'size$'\t'* ]]; then
+    local -a size=("${(@ps:\t:)rlines[1]}")
+    rlines[1]=()
+    sized=1
+    __NERV_TOTAL=${size[2]} __NERV_MAXDISP=${size[3]} __NERV_MAXDESC=${size[4]} __NERV_HASWIDE=${size[5]}
+    (( __NERV_MAXDISP > 32 )) && __NERV_MAXDISP=32   # as __nerv_measure_items does
+  fi
 
   # A command-word correction comes back alone — the engine returns it as
   # the whole answer (`complete.rs`, the `registry.lookup` miss branch),
@@ -1504,6 +1645,7 @@ __nerv_complete() {
   # the ones scraped from `--help`. Nothing captured keeps those.
   if (( unspecced )) && __nerv_compsys_rows "$send_line"; then
     rlines=("${__NERV_COMPSYS_ROWS[@]}")
+    sized=0
     # rc 6's "typed token is complete" described the rows just replaced.
     token_complete=0
   fi
@@ -1529,49 +1671,13 @@ __nerv_complete() {
   fi
   __nerv_clear_loading
 
-  # Shell-name rows arrive with the engine's generic description. The
-  # shell knows what each name really is: an alias paints its expansion
-  # ($aliases is already loaded for line expansion), a builtin or
-  # reserved word says so. A function keeps the generic label.
-  local __sn_i __sn_ins __sn_desc tab=$'\t'
-  for (( __sn_i = 1; __sn_i <= ${#rlines}; __sn_i++ )); do
-    __sn_ins="${rlines[__sn_i]%%$tab*}"
-    if (( ${+aliases[$__sn_ins]} )); then
-      __sn_desc="alias → ${aliases[$__sn_ins]}"
-    elif (( ${+functions[$__sn_ins]} )); then
-      continue
-    elif (( ${+builtins[$__sn_ins]} )); then
-      __sn_desc="builtin"
-    elif (( ${reswords[(Ie)$__sn_ins]} )); then
-      __sn_desc="reserved word"
-    else
-      continue
-    fi
-    local -a __sn_fields=("${(@ps:\t:)rlines[__sn_i]}")
-    # Only rows the engine sourced from the shell-name registry — a spec
-    # row that happens to share the name (`git gr` → `grep`) keeps its own.
-    if [[ "${__sn_fields[3]}" == "shell function" ]]; then
-      __sn_fields[3]="$__sn_desc"
-      rlines[__sn_i]="${(pj:\t:)__sn_fields}"
-    fi
-  done
-  # The ghost and the popup must not disagree: when the history ghost
-  # continues the word being typed into one of the rows (`yarn we` +
-  # ghost `b:start` → `web:start`), that row goes first, so the selection
-  # Enter and Tab act on is the one the grey text shows. The ghost's next
-  # word is compared to each row's insertion; a ghost that starts with a
-  # space finished the word already and names no row.
-  if [[ -n "$hist_ghost" && "$hist_ghost" != [[:space:]]* ]]; then
-    local want="${LBUFFER##*[[:space:]]}${hist_ghost%%[[:space:]]*}" __gi
-    for (( __gi = 2; __gi <= ${#rlines}; __gi++ )); do
-      if [[ "${rlines[__gi]%%$tab*}" == "$want" ]]; then
-        rlines=("${rlines[__gi]}" "${(@)rlines[1,__gi-1]}" "${(@)rlines[__gi+1,-1]}")
-        break
-      fi
-    done
+  __nerv_finish_rows
+  __NERV_ITEMS=("${rlines[@]}") __NERV_ITEMS_GHOST=$hist_ghost
+  # Size the box once; show_popup reads the cache.
+  if (( ! sized )); then
+    __NERV_TOTAL=${#rlines}
+    __nerv_measure_items
   fi
-  __NERV_ITEMS=("${rlines[@]}")
-  __nerv_measure_items   # size the box once; show_popup reads the cache
   # The "Immediately execute" sentinel shows ONLY at a segment boundary —
   # LBUFFER ends in whitespace or `/` (`z `, `cd apps/`), i.e. the user is
   # browsing, not filtering. There it's the default selection so Enter
@@ -1803,6 +1909,7 @@ __nerv_insert_and_requery() {
 
 # Enter: select if popup, else execute
 __nerv_line_finish() {
+  __nerv_catch_up
   # Enter inserts the highlighted item ONLY when a real item is selected
   # (SELECTED >= 1). It does not run it: an arrowed-to `src/` after
   # `cat ` lands on the line and stays, so a mis-highlight costs nothing
@@ -1849,6 +1956,7 @@ zle -N accept-line __nerv_line_finish
 # don't clear ITEMS but may leave ACTIVE stale, and we'd rather accept
 # than appear no-op.
 __nerv_accept() {
+  __nerv_catch_up
   if (( ${#__NERV_ITEMS} > 0 )); then
     if (( __NERV_SELECTED >= 1 )); then
       __nerv_insert_and_requery
@@ -1863,7 +1971,7 @@ __nerv_accept() {
     # LBUFFER still re-completes — and only defer to the key's previous
     # owner when nerv genuinely has nothing (filenames, etc).
     __NERV_PREV_LBUFFER=$'\x00'
-    __nerv_complete
+    __nerv_complete now
     if (( ${#__NERV_ITEMS} == 0 )); then
       # A plugin loaded after nerv may have kept nerv's widget as *its*
       # fallback: handing the key back and forth would never end.
@@ -1898,6 +2006,7 @@ __nerv_take_tab
 
 # Shift-Tab: cycle UP. Falls back to reverse-menu-complete outside Nerv.
 __nerv_accept_back() {
+  __nerv_catch_up
   if (( __NERV_ACTIVE && ${#__NERV_ITEMS} > 0 )); then
     __nerv_cycle_prev
     __nerv_show_popup "${__NERV_ITEMS[@]}"
@@ -1918,6 +2027,7 @@ bindkey '^[[Z' __nerv_accept_back
 # just wanted history. The `[[ -n "$BUFFER" ]]` guard is the belt; the
 # precmd reset below is the suspenders.
 __nerv_select_down() {
+  __nerv_catch_up
   if (( __NERV_ACTIVE && ${#__NERV_ITEMS} > 0 )) && [[ -n "$BUFFER" ]]; then
     __nerv_cycle_next
     __nerv_show_popup "${__NERV_ITEMS[@]}"
@@ -1929,6 +2039,7 @@ __nerv_select_down() {
 zle -N __nerv_select_down
 
 __nerv_select_up() {
+  __nerv_catch_up
   if (( __NERV_ACTIVE && ${#__NERV_ITEMS} > 0 )) && [[ -n "$BUFFER" ]]; then
     __nerv_cycle_prev
     __nerv_show_popup "${__NERV_ITEMS[@]}"
@@ -1950,11 +2061,12 @@ bindkey $'\eOA' __nerv_select_up
 # Outside the popup they fall back to history movement, mirroring
 # the arrow-key fallback above.
 __nerv_page_down() {
+  __nerv_catch_up
   if (( __NERV_ACTIVE && ${#__NERV_ITEMS} > 0 )) && [[ -n "$BUFFER" ]]; then
     local REPLY; __nerv_max_vis
-    local max=${#__NERV_ITEMS}
     (( __NERV_SELECTED += REPLY ))
-    (( __NERV_SELECTED > max )) && __NERV_SELECTED=$max
+    (( __NERV_SELECTED > __NERV_TOTAL )) && __NERV_SELECTED=$__NERV_TOTAL
+    __nerv_fill_items
     __nerv_show_popup "${__NERV_ITEMS[@]}"
   else
     zle down-line-or-history
@@ -1963,6 +2075,7 @@ __nerv_page_down() {
 zle -N __nerv_page_down
 
 __nerv_page_up() {
+  __nerv_catch_up
   if (( __NERV_ACTIVE && ${#__NERV_ITEMS} > 0 )) && [[ -n "$BUFFER" ]]; then
     local REPLY; __nerv_max_vis
     (( __NERV_SELECTED -= REPLY ))
@@ -1987,6 +2100,7 @@ bindkey $'\e[6~' __nerv_page_down
 # __nerv_complete so the popup reappears when the cursor lands back
 # at the end of the buffer.
 __nerv_accept_ghost() {
+  __nerv_catch_up
   # A zsh-autosuggestions ghost is accepted by its own forward-char wrapper.
   if (( ! __NERV_GHOST_OFF )) && [[ -n "$POSTDISPLAY" && -z "$RBUFFER" ]]; then
     LBUFFER+="$POSTDISPLAY"
@@ -2030,7 +2144,11 @@ __nerv_pre_redraw() {
   # nothing, and only a moved cursor (or an unwrapped edit) gets a
   # fresh query. Dismiss/Esc mark the current LBUFFER seen
   # (`PREV=LBUFFER`, not a popup) so a dismissed line stays dismissed.
+  # A key typed into a recalled line and put off by __nerv_defer is an edit,
+  # not a recall: marking it seen would drop the catch-up.
   if [[ $LBUFFER != "$__NERV_PREV_LBUFFER" ]] \
+     && ! [[ $__NERV_PREV_LBUFFER == $'\x00' \
+             && $LASTWIDGET == (self-insert|backward-delete-char|__nerv_space) ]] \
      && { (( HISTNO != HISTCMD )) \
           || [[ $LASTWIDGET == *(history|-or-search|beginning-search|atuin)* ]] }; then
     __nerv_hide_popup
@@ -2138,6 +2256,7 @@ bindkey '^G' __nerv_dismiss
 # of this file so the bare-Esc binding fires instantly without waiting
 # for a longer escape sequence like `\e[A`.
 __nerv_escape() {
+  __nerv_catch_up
   if (( __NERV_ACTIVE )); then
     __nerv_hide_popup
     # Mark seen, not unseen: the pre-redraw hook re-queries any LBUFFER

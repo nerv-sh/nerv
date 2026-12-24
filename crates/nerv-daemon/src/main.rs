@@ -199,14 +199,23 @@ async fn main() -> anyhow::Result<()> {
     // Hot-reload: nerv.toml Create/Modify events re-read the file; the
     // loop arm below applies them. A missing config dir (or a failed
     // watcher) only logs — the daemon keeps boot-time values.
+    //
+    // On its own thread: the socket is bound, and a client that connected
+    // would wait for its first reply until `fseventsd` answered — seconds,
+    // when that is busy. The watcher lives in the channel, as long as the
+    // receiver does. An edit made before it was up is read by the nudge.
     let (cfg_tx, mut cfg_rx) = tokio::sync::mpsc::channel::<()>(8);
-    let _config_watcher = start_config_watcher(cfg_tx);
-    if _config_watcher.is_none() {
-        warn!(
+    let (watcher_tx, _config_watcher) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || match start_config_watcher(cfg_tx.clone()) {
+        Some(watcher) => {
+            let _ = watcher_tx.send(watcher);
+            let _ = cfg_tx.try_send(());
+        }
+        None => warn!(
             path = ?Config::config_file_path(),
             "nerv.toml watcher unavailable — config edits need a restart"
-        );
-    }
+        ),
+    });
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -540,14 +549,12 @@ fn reload_config_from_file(shared: &Shared, path: &std::path::Path) -> Config {
     if let Ok(mut cur) = shared.config.write() {
         *cur = cfg;
     }
-    if cfg.derived.enabled {
-        if let Some(dir) = paths::derived_specs_dir() {
-            let _ = std::fs::create_dir_all(&dir);
-            shared.registry.set_derivation(Some(dir));
-        }
-    } else {
-        shared.registry.set_derivation(None);
+    // Resolved as at boot, so `NERV_SPECS_DIR` still means no derived layer.
+    let derived = paths::resolve_spec_layers(cfg.derived.enabled).and_then(|l| l.derived);
+    if let Some(dir) = &derived {
+        let _ = std::fs::create_dir_all(dir);
     }
+    shared.registry.set_derivation(derived);
     cfg
 }
 
@@ -1108,16 +1115,42 @@ fn engine_complete_paths(
     // passed through as-is, `git commit -m 한글 --am` reached the engine
     // four bytes short and completed `-` instead of `--am`.
     let before = before_cursor(line, cursor);
+    let words = completed_words(before);
+    let (at, prev) = (cwd.unwrap_or(""), ranking.prev);
+    // The command word is ranked by the same terms as every later one.
+    let signals = ranking.history.map(|h| {
+        if words.is_empty() {
+            Arc::new(h.command_signals(partial_word(before), at, prev))
+        } else {
+            h.token_signals(&words, at, prev)
+        }
+    });
+    let names_with_ran = names.map(|names| {
+        let signals = signals.as_deref().filter(|_| words.is_empty());
+        move || {
+            let ran = signals.map(|s| s.tokens.keys().cloned().collect());
+            names().with_ran(ran.unwrap_or_default())
+        }
+    });
+    let names = names_with_ran
+        .as_ref()
+        .map(|f| f as &dyn Fn() -> CommandNames);
     let mut result = complete_in(line, before.len(), registry, cwd_path, mode, names);
     let path_arg = result.path_arg;
-    let signals = ranking
-        .history
-        .map(|h| h.token_signals(&completed_words(before), cwd.unwrap_or(""), ranking.prev));
+    // The engine orders command names by source (accepted, spec, `PATH`),
+    // which is all it knows. With the runs at hand they rank like any other
+    // word, and that order only breaks ties.
+    if words.is_empty() && signals.is_some() {
+        for s in &mut result.items {
+            s.source_ranked = false;
+        }
+    }
     let mut history_words = std::collections::HashSet::new();
-    if let Some(sig) = signals
-        .as_deref()
-        .filter(|_| wants_history_rows(&result.items, result.reason.as_deref()))
-    {
+    // Not for the command word: a line in the history may name a tool that
+    // is gone, and `CommandNames` already offers the ones on `PATH`.
+    if let Some(sig) = signals.as_deref().filter(|_| {
+        !words.is_empty() && wants_history_rows(&result.items, result.reason.as_deref())
+    }) {
         let extra = history_rows(sig, &result.items, partial_word(before), cwd_path, path_arg);
         history_words = extra.iter().map(|s| s.insertion.clone()).collect();
         result.items.extend(extra);
@@ -1725,6 +1758,11 @@ mod tests {
         let applied = reload_config_from_file(&shared, &cfg_file);
         assert!(applied.derived.enabled);
         assert!(shared.registry.derivation_enabled());
+        // An isolated spec dir stays isolated: nobody's `--help` is run.
+        unsafe { std::env::set_var("NERV_SPECS_DIR", home.path()) };
+        reload_config_from_file(&shared, &cfg_file);
+        unsafe { std::env::remove_var("NERV_SPECS_DIR") };
+        assert!(!shared.registry.derivation_enabled());
         match prev {
             Some(p) => unsafe { std::env::set_var("HOME", p) },
             None => unsafe { std::env::remove_var("HOME") },
@@ -2170,6 +2208,38 @@ mod tests {
         );
         assert_eq!(order(&in_a)[0], "dev");
         assert_eq!(order(&in_b)[0], "build");
+    }
+
+    /// The command word goes through the same ranking: the tool run in
+    /// this directory comes before one that sorts first by name.
+    #[test]
+    fn the_command_word_is_ranked_by_what_ran() {
+        let history = HistoryStore::empty();
+        for _ in 0..3 {
+            run(&history, "tig status", "/a");
+        }
+        run(&history, "tar xf x.tgz", "/b");
+        let names = || {
+            let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+            CommandNames::from_parts(vec![], list(&["tar", "tsc"]), list(&["tig", "tty"]))
+        };
+        let resp = engine_complete(
+            &SpecRegistry::empty(),
+            Ranking {
+                frecency: &FrecencyStore::empty(),
+                history: Some(&history),
+                prev: "",
+            },
+            Some(&names),
+            "t",
+            1,
+            Some("/a"),
+            MatchMode::Prefix,
+        );
+        let Response::Suggestions { items, .. } = resp else {
+            panic!("no rows: {resp:?}");
+        };
+        assert_eq!(order(&items), ["tig", "tar", "tsc"]);
     }
 
     fn run_after(history: &HistoryStore, command: &str, prev: &str) {

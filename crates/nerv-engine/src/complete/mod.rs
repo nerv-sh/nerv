@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Lazy spec set, keyed by binary name.
 ///
@@ -80,6 +80,11 @@ struct LayerSet {
     derive_into: Option<PathBuf>,
 }
 
+type SpecWatcher = Box<dyn notify::Watcher + Send + Sync>;
+/// Spec stems whose file changed, on their way from the watcher to
+/// [`SpecRegistry::lookup`].
+type PendingStems = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
 pub struct SpecRegistry {
     /// All layer views (see [`LayerSet`]): one lock so a runtime swap
     /// never shows a mixed generation. Empty for in-code registries
@@ -102,10 +107,11 @@ pub struct SpecRegistry {
     /// at lookup-time so any cached entry gets re-read from disk on the
     /// very next call. `None` when no watcher is active (e.g. empty
     /// registry, dir doesn't exist, or notify failed to start).
-    pending_invalidations: Option<Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
+    pending_invalidations: Option<PendingStems>,
     /// Held to keep the watcher thread alive for the registry's lifetime.
-    /// Dropping the watcher stops the FS event stream.
-    _watcher: Option<Box<dyn notify::Watcher + Send + Sync>>,
+    /// Dropping the watcher stops the FS event stream. Empty when it could
+    /// not start, or (the daemon's registry) has not finished starting.
+    _watcher: Arc<OnceLock<SpecWatcher>>,
     /// Where to write a spec derived from a command's own `--help` when
     /// no layer has one (`crate::derived`). `None` disables derivation
     /// entirely — nothing is ever spawned. Always the last entry of
@@ -128,7 +134,7 @@ impl std::fmt::Debug for SpecRegistry {
         f.debug_struct("SpecRegistry")
             .field("dirs", &self.layer_snapshot().0)
             .field("cache", &self.cache)
-            .field("watcher_active", &self._watcher.is_some())
+            .field("watcher_active", &self._watcher.get().is_some())
             .finish()
     }
 }
@@ -141,7 +147,7 @@ impl Default for SpecRegistry {
             next_tick: Arc::new(AtomicU64::new(0)),
             inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             pending_invalidations: None,
-            _watcher: None,
+            _watcher: Arc::default(),
             derive_gate: Arc::new(AtomicBool::new(false)),
             spliced: Arc::new(RwLock::new(None)),
         }
@@ -203,7 +209,11 @@ impl SpecRegistry {
     /// is created later is still probed on lookup but not watched (restart
     /// the daemon — `docs/spec-conversion-policy.md` §6.1 "사용자 overlay").
     pub fn at_dirs(dirs: &[PathBuf]) -> Self {
-        Self::at_dirs_deriving(dirs, None)
+        let (registry, pending) = Self::unwatched(dirs, None);
+        if let Some(watcher) = start_spec_watcher(dirs, pending) {
+            let _ = registry._watcher.set(watcher);
+        }
+        registry
     }
 
     /// The daemon's registry over a resolved layer set. When the layers
@@ -212,8 +222,21 @@ impl SpecRegistry {
     /// the last read layer and the write target, so the write is read
     /// straight back. Read-only consumers (doctor, `spec list`) use
     /// [`at_dirs`](Self::at_dirs) and never derive.
+    ///
+    /// The watcher starts on its own thread: registering with a busy
+    /// `fseventsd` takes up to seconds, and the daemon has no socket until
+    /// this returns. Until then the mtime check in [`lookup`](Self::lookup)
+    /// sees every edit.
     pub fn for_layers(layers: &crate::paths::SpecLayers) -> Self {
-        Self::at_dirs_deriving(&layers.dirs(), layers.derived.clone())
+        let dirs = layers.dirs();
+        let (registry, pending) = Self::unwatched(&dirs, layers.derived.clone());
+        let slot = registry._watcher.clone();
+        std::thread::spawn(move || {
+            if let Some(watcher) = start_spec_watcher(&dirs, pending) {
+                let _ = slot.set(watcher);
+            }
+        });
+        registry
     }
 
     /// Split `dirs` into the [`LayerSet`] views: everything in order,
@@ -289,19 +312,20 @@ impl SpecRegistry {
         self.derive_gate.load(Ordering::Relaxed)
     }
 
-    fn at_dirs_deriving(dirs: &[PathBuf], derive_into: Option<PathBuf>) -> Self {
-        let pending = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        let watcher = start_spec_watcher(dirs, pending.clone());
-        Self {
+    /// A registry over `dirs` and the queue its watcher is to fill.
+    fn unwatched(dirs: &[PathBuf], derive_into: Option<PathBuf>) -> (Self, PendingStems) {
+        let pending = PendingStems::default();
+        let registry = Self {
             layers: std::sync::RwLock::new(Self::split_layers(dirs, derive_into.clone())),
             cache: Arc::new(RwLock::new(HashMap::new())),
             next_tick: Arc::new(AtomicU64::new(0)),
             inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-            pending_invalidations: Some(pending),
-            _watcher: watcher,
+            pending_invalidations: Some(pending.clone()),
+            _watcher: Arc::default(),
             derive_gate: Arc::new(AtomicBool::new(derive_into.is_some())),
             spliced: Arc::new(RwLock::new(None)),
-        }
+        };
+        (registry, pending)
     }
 
     /// Build a registry over `dirs` (see `at_dirs`) and eagerly scan every
@@ -615,23 +639,30 @@ impl SpecRegistry {
             return None;
         }
         dirs.iter().find_map(|dir| {
-            // Canonicalized once per layer (not per candidate): hits are
-            // rare next to misses, and both candidates share the dir.
-            let canon_dir = fs::canonicalize(dir).ok()?;
             [
                 dir.join(format!("{name}.json")),
                 dir.join(format!("{name}.json.gz")),
             ]
             .into_iter()
             .find_map(|p| {
-                let meta = p.metadata().ok()?;
-                // Containment after the fact, on hits only (misses cost no
-                // extra stat): a symlink inside the layer pointing out must
-                // not serve outside bytes — fall through to the next layer.
-                let canon = fs::canonicalize(&p).ok()?;
-                if !canon.starts_with(&canon_dir) {
-                    return None;
+                let meta = p.symlink_metadata().ok()?;
+                // A symlink inside the layer pointing out must not serve
+                // outside bytes — fall through to the next layer. Plain
+                // files in plain directories cannot leave it, and only a
+                // link pays for the two `realpath`s that tell: done for
+                // every file they were 40% of a keystroke's CPU.
+                let linked = meta.is_symlink()
+                    || p.ancestors()
+                        .skip(1)
+                        .take_while(|a| *a != dir.as_path())
+                        .any(|a| a.symlink_metadata().map_or(true, |m| m.is_symlink()));
+                if !linked {
+                    return Some((p, meta));
                 }
+                let inside = fs::canonicalize(&p)
+                    .ok()?
+                    .starts_with(fs::canonicalize(dir).ok()?);
+                let meta = inside.then(|| p.metadata().ok())??;
                 Some((p, meta))
             })
         })
@@ -873,10 +904,7 @@ fn spec_files(dirs: &[PathBuf]) -> impl Iterator<Item = (PathBuf, String)> + '_ 
 /// `None` when the watcher fails to start or no layer could be watched
 /// (the registry stays correct via mtime polling so this is a soft
 /// failure); a layer that doesn't exist yet is skipped, not fatal.
-fn start_spec_watcher(
-    dirs: &[PathBuf],
-    pending: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-) -> Option<Box<dyn notify::Watcher + Send + Sync>> {
+fn start_spec_watcher(dirs: &[PathBuf], pending: PendingStems) -> Option<SpecWatcher> {
     use notify::{EventKind, RecursiveMode, Watcher};
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -1000,6 +1028,11 @@ pub struct CommandNames {
     /// like the other two: the daemon swaps an `Arc` in place, and a
     /// first-token keystroke must not clone a few thousand names.
     shell: Arc<Vec<String>>,
+    /// First words of commands that ran before. Not a source of names —
+    /// a line in the history may name a tool long gone — but the reason a
+    /// `PATH` name is offered from its first letter (`t` → `tig`), where
+    /// [`path_prefix_allowed`] keeps the other few thousand out.
+    ran: std::collections::HashSet<String>,
     /// The `PATH` list is not the current one: no scan has finished, or
     /// a directory changed since. A word missing from it may still be a
     /// real command, so nothing is called a typo until the scan lands.
@@ -1026,8 +1059,15 @@ impl CommandNames {
             stems,
             path,
             shell,
+            ran: Default::default(),
             path_pending: false,
         }
+    }
+
+    /// Add the command words the history knows (see the field).
+    pub fn with_ran(mut self, ran: std::collections::HashSet<String>) -> Self {
+        self.ran = ran;
+        self
     }
 
     /// Mark the `PATH` list as stale or not yet read (see the field).
@@ -1137,6 +1177,15 @@ pub fn complete_command_name(prefix: &str, names: &CommandNames) -> Vec<Suggesti
         return vec![];
     }
     let with_path = path_prefix_allowed(prefix);
+    let ran_on_path: Vec<String> = if with_path || names.ran.is_empty() {
+        vec![]
+    } else {
+        let on_path = names.path.iter();
+        on_path
+            .filter(|n| n.starts_with(prefix) && names.ran.contains(n.as_str()))
+            .cloned()
+            .collect()
+    };
     let sources = [
         (names.frecent.as_slice(), "recent"),
         (names.stems.as_slice(), "spec"),
@@ -1148,6 +1197,7 @@ pub fn complete_command_name(prefix: &str, names: &CommandNames) -> Vec<Suggesti
             },
             "bin",
         ),
+        (ran_on_path.as_slice(), "bin"),
         // Shell names (alias·builtin·reserved word·function), the
         // session-local fourth source (plan slice 02). The widget
         // rewrites the generic label per kind — alias rows show the
@@ -6662,6 +6712,21 @@ region = us-east-1
         assert_eq!(rows, [("git", "recent"), ("gitk", "spec")]);
     }
 
+    /// One letter does not open the whole of `PATH`, only what ran before;
+    /// and a line in the history is no proof its tool is still there.
+    #[test]
+    fn a_path_name_that_ran_before_is_offered_from_its_first_letter() {
+        let path = ["tig", "tiff2pdf", "w"].map(String::from).to_vec();
+        let names = CommandNames::from_parts(vec![], vec!["tar".into()], path)
+            .with_ran(["tig", "tgone", "w"].map(String::from).into());
+        let rows = |p: &str| -> Vec<String> {
+            let out = complete_command_name(p, &names);
+            out.into_iter().map(|s| s.insertion).collect()
+        };
+        assert_eq!(rows("t"), ["tar", "tig"]);
+        assert_eq!(rows("ti"), ["tig", "tiff2pdf"]);
+    }
+
     /// The whole point of the feature: the top of `misses.tsv` is typos
     /// (`zpeh` 14, `yanr` 5, `gitp` 5), which prefix matching can never
     /// reach. One row, labelled so the user sees it is a correction.
@@ -8576,7 +8641,10 @@ region = us-east-1
         let ghost = bundled.path().join("no-such-overlay");
         let reg = SpecRegistry::at_dirs(&[ghost, bundled.path().to_path_buf()]);
         assert_eq!(reg.lookup("foo").expect("bundled still serves").name, "foo");
-        assert!(reg._watcher.is_some(), "watcher must survive one bad layer");
+        assert!(
+            reg._watcher.get().is_some(),
+            "watcher must survive one bad layer"
+        );
     }
 
     /// Editing an overlay file while the registry is live lands on the next
