@@ -488,7 +488,7 @@ THEN: 첫 키 뒤 화면에 `…loading` 이 남아 있고, 다음 키에 행이
 - 판정 소스는 pong 의 `version` 필드다. 필드가 없는 응답에는 **경고하지 않는다** —
   기존 `✓ daemon` 행 그대로. doctor 가 조용히 넘어가는 유일한 자리.
 - 버전이 같으면 **경고 행이 없다** — `✓ daemon` 행만, 신규 설치 출력 불변.
-- 자동 재기동은 하지 않는다 (§3.6.6 / README "What Nerv will never do"). 조치는
+- 자동 재기동은 하지 않는다 (§3.6.6 / README "Privacy, and what Nerv will never do"). 조치는
   사용자가 명령을 실행하는 것.
 
 ---
